@@ -15,6 +15,7 @@ linear math for the smaller INT8 blocks until a W8A16 linear kernel is wired in.
 
 from __future__ import annotations
 
+import os
 from typing import Any, Protocol
 
 import torch
@@ -55,10 +56,14 @@ from vllm.model_executor.layers.quantization.utils.allspark_utils import (
     is_allspark_supported_device_capability,
 )
 from vllm.model_executor.layers.quantization.utils.marlin_utils import (
-    get_marlin_input_dtype,
-    marlin_act_int8_process_scales,
     marlin_make_workspace_new,
     marlin_moe_permute_scales,
+)
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    INT4_DTYPE,
+    QuantKey,
+    kInt4Static32GroupScale,
+    kInt8DynamicTokenSym,
 )
 from vllm.model_executor.parameter import (
     BlockQuantScaleParameter,
@@ -172,18 +177,18 @@ def _block_scale_to_fp32(scale: torch.Tensor) -> torch.Tensor:
     """Convert a per-128x128-tile block scale to FP32, in either on-disk
     convention DeepSeek V4 checkpoints use.
 
-    * MX-style UE8M0 (``float8_e8m0fnu``, or its raw int8/uint8 byte view):
-      the stored byte IS a biased power-of-two exponent -> ``exp2(byte-127)``.
-      This is what ``deepseek-ai/DeepSeek-V4-Flash``'s attention/dense FP8
+    * MX-style UE8M0 (`float8_e8m0fnu`, or its raw int8/uint8 byte view):
+      the stored byte IS a biased power-of-two exponent -> `exp2(byte-127)`.
+      This is what `deepseek-ai/DeepSeek-V4-Flash`'s attention/dense FP8
       linears use.
-    * classic per-tile float scale (``float32``, and by extension bf16/fp16
+    * classic per-tile float scale (`float32`, and by extension bf16/fp16
       if a caller narrows it): the stored value already IS the scale factor,
       used verbatim. This is what
-      ``deepseek-ai/DeepSeek-V4-Flash-Base`` uses for the SAME tensor roles
+      `deepseek-ai/DeepSeek-V4-Flash-Base` uses for the SAME tensor roles
       (attention/dense FP8 linears AND, unlike Flash, the routed experts).
 
     Both conventions decode to the same physical quantity (a per-tile FP32
-    multiplier), so every ``fp8-block -> {INT8,UINT8,INT4}`` requant function
+    multiplier), so every `fp8-block -> {INT8,UINT8,INT4}` requant function
     below is source-format-agnostic once it goes through this helper.
     """
     if scale.dtype == torch.float8_e8m0fnu:
@@ -360,7 +365,7 @@ def quantize_fp32_to_uint4_asym_w4a16(
     This is the quality-search representation for the next DeepSeek V4 expert
     format. It is intentionally separate from the current symmetric Marlin
     runtime path because AWQ/GPTQ-compatible kernels consume explicit
-    zero-points, not the implicit ``u4 - 8`` convention.
+    zero-points, not the implicit `u4 - 8` convention.
     """
     if weight.shape[-1] % group_size != 0:
         raise ValueError(
@@ -396,7 +401,7 @@ def quantize_fp32_to_uint4_affine_w4a16(
     """Quantize FP weights to affine UINT4 with explicit per-group bias.
 
     This mirrors MLX-style affine quantization more closely than the zero-point
-    form: dequantized weights are ``q * scale + bias``.
+    form: dequantized weights are `q * scale + bias`.
     """
     if weight.shape[-1] % group_size != 0:
         raise ValueError(
@@ -427,8 +432,8 @@ def requantize_fp8_to_int8_w8a16(
 ) -> dict[str, torch.Tensor | tuple[int, int]]:
     """Convert one FP8 e4m3 tensor to INT8 W8A16 with 2D block scales.
 
-    ``scale_block`` accepts either on-disk convention (see
-    ``_block_scale_to_fp32``): MX-style UE8M0 (Flash) or classic FP32 per-tile
+    `scale_block` accepts either on-disk convention (see
+    `_block_scale_to_fp32`): MX-style UE8M0 (Flash) or classic FP32 per-tile
     (Flash-Base).
     """
     if weight_fp8.dtype != torch.float8_e4m3fn:
@@ -470,14 +475,14 @@ def dequantize_fp8_block_to_bf16(
 ) -> torch.Tensor:
     """Dequantize one FP8 e4m3 tensor with 2D block scales to BF16.
 
-    ``scale_block`` accepts either on-disk convention (see
-    ``_block_scale_to_fp32``): MX-style UE8M0 (Flash) or classic FP32 per-tile
+    `scale_block` accepts either on-disk convention (see
+    `_block_scale_to_fp32`): MX-style UE8M0 (Flash) or classic FP32 per-tile
     (Flash-Base).
 
     This is the lossless-as-possible target for tensors that are consumed as
-    BF16 at runtime anyway (``wo_a``): the FP8 e4m3 mantissa (3 bits) fits inside
-    BF16 (8 bits) with room to spare, so ``fp8 -> bf16`` is far more faithful
-    than the ``fp8 -> int8 -> bf16`` round trip the dense INT8 path uses.
+    BF16 at runtime anyway (`wo_a`): the FP8 e4m3 mantissa (3 bits) fits inside
+    BF16 (8 bits) with room to spare, so `fp8 -> bf16` is far more faithful
+    than the `fp8 -> int8 -> bf16` round trip the dense INT8 path uses.
     """
     if weight_fp8.dtype != torch.float8_e4m3fn:
         raise TypeError(f"weight must be float8_e4m3fn, got {weight_fp8.dtype}")
@@ -505,8 +510,8 @@ def requantize_fp8_to_allspark_uint8_w8a16(
 ) -> dict[str, torch.Tensor | str]:
     """Convert one FP8 e4m3 tensor to AllSpark channelwise UINT8 W8A16.
 
-    ``scale_block`` accepts either on-disk convention (see
-    ``_block_scale_to_fp32``): MX-style UE8M0 (Flash) or classic FP32 per-tile
+    `scale_block` accepts either on-disk convention (see
+    `_block_scale_to_fp32`): MX-style UE8M0 (Flash) or classic FP32 per-tile
     (Flash-Base).
 
     AllSpark's Ampere kernel consumes per-output-channel scales and stores
@@ -771,19 +776,34 @@ class Dsv4IntConfig(QuantizationConfig):
         return None
 
     def resolve_marlin_input_dtype(self) -> torch.dtype | None:
-        """Marlin routed-expert input dtype (W4A16 vs W4A8-INT8).
+        """Routed-expert input dtype (W4A16 Marlin vs W4A8-INT8 Humming).
 
-        Precedence: ``vllm`` kernel block > ``VLLM_MARLIN_INPUT_DTYPE``
-        env > default (None = W4A16). An explicit ``vllm.kernels`` list is
-        authoritative: listing ``marlin_act_int8_process_scales`` selects the
-        INT8 integer-MMA activation path, while omitting it selects W4A16 even
-        when the upstream env is set. Without a block, INT4/INT8 checkpoint
+        Precedence: `vllm` kernel block > `VLLM_MARLIN_INPUT_DTYPE`
+        env > default (None = W4A16). An explicit `vllm.kernels` list is
+        authoritative: listing `DENSE_EXPERTS_INT8_ACTIVATION` (or its
+        legacy `marlin_act_int8_process_scales` alias) selects the INT8
+        integer-MMA activation path, while omitting it selects W4A16 even
+        when the legacy env is set. Without a block, INT4/INT8 checkpoint
         groups imply INT8 activations; incomplete configs fall back to the
-        upstream environment setting.
+        environment setting.
         """
         if getattr(self, "kernels_explicit", False):
             return self.expert_input_dtype
-        return self.expert_input_dtype or get_marlin_input_dtype()
+        if self.expert_input_dtype is not None:
+            return self.expert_input_dtype
+        raw_env = os.environ.get("VLLM_MARLIN_INPUT_DTYPE")
+        if raw_env is None:
+            return None
+        lowered = raw_env.strip().lower()
+        if lowered == "int8":
+            return torch.int8
+        if lowered == "fp8":
+            from vllm.platforms import current_platform
+
+            return current_platform.fp8_dtype()
+        raise ValueError(
+            f"Unknown VLLM_MARLIN_INPUT_DTYPE={raw_env!r}; expected 'int8' or 'fp8'"
+        )
 
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
@@ -814,7 +834,7 @@ class Dsv4Mxfp4Int8Config(Dsv4IntConfig):
     This keeps the DeepSeek/MLX-style routed expert representation intact
     (E2M1 packed weights with E8M0 group scales) while using the Ampere INT8
     dense linear path for FP8 checkpoint tensors. It is the apples-to-apples
-    comparison point for ``mxfp4+fp8`` versus ``mxfp4+int8``.
+    comparison point for `mxfp4+fp8` versus `mxfp4+int8`.
     """
 
     QUANT_METHOD_NAME: QuantizationMethods = "dsv4_mxfp4_int8"
@@ -1095,8 +1115,34 @@ class Dsv4Int8LinearMethod(LinearMethodBase):
         return F.linear(x, layer.weight, bias)
 
 
+class _Dsv4Int4HummingWeightSchema:
+    """Adapter from DSV4's packed INT4 (biased uint4 nibble pairs) to Humming."""
+
+    def __init__(self, group_size: int) -> None:
+        self.group_size = group_size
+
+    def convert_humming(
+        self,
+        tensors: dict[str, torch.Tensor],
+        shape_n_stacks: list[int],
+        shape_k_stacks: list[int],
+        param_dtype: torch.dtype,
+        num_experts: int | None = None,
+    ) -> tuple[Any, dict[str, torch.Tensor]]:
+        del shape_n_stacks, shape_k_stacks, num_experts
+        from vllm.utils.humming import HummingWeightSchema, dtypes
+
+        schema = HummingWeightSchema(
+            b_dtype=dtypes.uint4,
+            weight_scale_group_size=self.group_size,
+        )
+        weight = tensors["weight"].contiguous().view(torch.int32)
+        weight_scale = tensors["weight_scale"].to(param_dtype)
+        return schema, {"weight": weight, "weight_scale": weight_scale}
+
+
 class Dsv4Int4MoEMethod(FusedMoEMethodBase):
-    """Routed expert INT4 W4A16 method using Marlin on Ampere."""
+    """Routed expert INT4 method (Marlin for W4A16, Humming for W4A8 INT8)."""
 
     GROUP_SIZE = 32
 
@@ -1106,10 +1152,9 @@ class Dsv4Int4MoEMethod(FusedMoEMethodBase):
         self.num_experts = 0
         self.hidden_size = 0
         self.intermediate_size = 0
-        # Marlin input dtype (W4A16 vs W4A8-INT8): vllm kernel block >
-        # VLLM_MARLIN_INPUT_DTYPE env > default. See
-        # Dsv4IntConfig.resolve_marlin_input_dtype.
         self.input_dtype = quant_config.resolve_marlin_input_dtype()
+        self.humming_configs: dict[str, Any] | None = None
+        self.moe_kernel: Any = None
 
     def create_weights(
         self,
@@ -1182,11 +1227,10 @@ class Dsv4Int4MoEMethod(FusedMoEMethodBase):
         *,
         size_n: int,
         size_k: int,
-        is_a_8bit: bool = False,
     ) -> torch.Tensor:
         """Repack checkpoint-layout int4 experts into Marlin layout.
 
-        CONSUMES ``weight``: the returned tensor aliases its storage and the
+        CONSUMES `weight`: the returned tensor aliases its storage and the
         original payload is overwritten (see the storage-reuse note below).
         Callers must treat the input as dead, as
         process_weights_after_loading does via replace_parameter.
@@ -1201,7 +1245,6 @@ class Dsv4Int4MoEMethod(FusedMoEMethodBase):
                 size_k,
                 size_n,
                 4,
-                is_a_8bit=is_a_8bit,
             )
 
         first = pack_one(weight[0])
@@ -1222,16 +1265,50 @@ class Dsv4Int4MoEMethod(FusedMoEMethodBase):
         return storage.view(num_experts, *first.shape)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if self.input_dtype == torch.int8:
+            from vllm.model_executor.layers.quantization.utils.humming import (
+                convert_to_humming_moe_kernel_format,
+                get_humming_moe_quant_config,
+                make_humming_moe_kernel,
+                quant_key_to_input_schema,
+                select_humming_moe_experts,
+            )
+
+            assert isinstance(layer, RoutedExperts)
+            weight_key = QuantKey(INT4_DTYPE, kInt4Static32GroupScale)
+            activation_key = kInt8DynamicTokenSym
+            experts_cls = select_humming_moe_experts(
+                self.moe, weight_key, activation_key
+            )
+            if experts_cls is None:
+                raise RuntimeError(
+                    "Humming MoE backend is unavailable for DSV4 INT4+INT8 experts"
+                )
+            self.humming_configs = convert_to_humming_moe_kernel_format(
+                layer,
+                weight_schema=_Dsv4Int4HummingWeightSchema(self.GROUP_SIZE),
+                input_schema=quant_key_to_input_schema(activation_key),
+                allow_input_schema_fallback=False,
+            )
+            self.moe_quant_config = get_humming_moe_quant_config(
+                layer, self.humming_configs
+            )
+            self.moe_kernel = make_humming_moe_kernel(
+                self.moe_quant_config,
+                self.moe,
+                experts_cls,
+                routing_tables=layer._expert_routing_tables(),
+            )
+            return
+
         hidden_size = self.hidden_size
         intermediate = self.intermediate_size
         device = layer.w13_weight.device
-        is_a_8bit = self.input_dtype is not None and self.input_dtype.itemsize == 1
 
         w13 = self._repack_int4_for_marlin(
             layer.w13_weight.data,
             size_n=2 * intermediate,
             size_k=hidden_size,
-            is_a_8bit=is_a_8bit,
         )
         replace_parameter(layer, "w13_weight", w13)
 
@@ -1239,7 +1316,6 @@ class Dsv4Int4MoEMethod(FusedMoEMethodBase):
             layer.w2_weight.data,
             size_n=hidden_size,
             size_k=intermediate,
-            is_a_8bit=is_a_8bit,
         )
         replace_parameter(layer, "w2_weight", w2)
 
@@ -1249,7 +1325,6 @@ class Dsv4Int4MoEMethod(FusedMoEMethodBase):
             size_k=hidden_size,
             size_n=2 * intermediate,
             group_size=self.GROUP_SIZE,
-            is_a_8bit=is_a_8bit,
         )
         w2_scale = layer.w2_weight_scale.data.transpose(1, 2).contiguous()
         w2_scale = marlin_moe_permute_scales(
@@ -1257,23 +1332,7 @@ class Dsv4Int4MoEMethod(FusedMoEMethodBase):
             size_k=intermediate,
             size_n=hidden_size,
             group_size=self.GROUP_SIZE,
-            is_a_8bit=is_a_8bit,
         )
-
-        if self.input_dtype == torch.int8:
-            # Group scales become int16-quantized relative values; the global
-            # factor folds into the per-token activation scales inside
-            # fused_marlin_moe (input_global_scale1/2).
-            w13_scale, w13_input_global_scale = marlin_act_int8_process_scales(
-                w13_scale
-            )
-            w2_scale, w2_input_global_scale = marlin_act_int8_process_scales(w2_scale)
-            layer.w13_input_global_scale = torch.nn.Parameter(
-                w13_input_global_scale, requires_grad=False
-            )
-            layer.w2_input_global_scale = torch.nn.Parameter(
-                w2_input_global_scale, requires_grad=False
-            )
 
         replace_parameter(layer, "w13_weight_scale", w13_scale)
         replace_parameter(layer, "w2_weight_scale", w2_scale)
@@ -1284,6 +1343,13 @@ class Dsv4Int4MoEMethod(FusedMoEMethodBase):
     def get_fused_moe_quant_config(
         self, layer: torch.nn.Module
     ) -> FusedMoEQuantConfig | None:
+        if self.input_dtype == torch.int8:
+            from vllm.model_executor.layers.quantization.utils.humming import (
+                get_humming_moe_quant_config,
+            )
+
+            assert isinstance(layer, RoutedExperts)
+            return get_humming_moe_quant_config(layer, self.humming_configs)
         return int4_w4a16_moe_quant_config(
             w1_scale=layer.w13_weight_scale,
             w2_scale=layer.w2_weight_scale,
@@ -1301,6 +1367,20 @@ class Dsv4Int4MoEMethod(FusedMoEMethodBase):
         shared_experts: Any = None,
         shared_experts_input: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if self.moe_kernel is not None:
+            return self.moe_kernel.apply(
+                hidden_states=x,
+                w1=layer.w13_weight,
+                w2=layer.w2_weight,
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+                activation=layer.activation,
+                global_num_experts=layer.global_num_experts,
+                expert_map=layer.expert_map,
+                apply_router_weight_on_input=layer.apply_router_weight_on_input,
+                shared_experts=shared_experts,
+                shared_experts_input=shared_experts_input,
+            )
         del shared_experts, shared_experts_input
         return fused_marlin_moe(
             x,
@@ -1318,7 +1398,4 @@ class Dsv4Int4MoEMethod(FusedMoEMethodBase):
             activation=layer.activation,
             expert_map=layer.expert_map,
             workspace=layer.workspace,
-            input_dtype=self.input_dtype,
-            input_global_scale1=getattr(layer, "w13_input_global_scale", None),
-            input_global_scale2=getattr(layer, "w2_input_global_scale", None),
         )

@@ -4,20 +4,24 @@
 
 from collections import deque
 from dataclasses import dataclass
+from typing import cast
 
 import numpy as np
 import torch
 
 import vllm.envs as envs
-from vllm.distributed.parallel_state import get_pp_group
+from vllm.distributed.parallel_state import get_pp_group, get_tp_group
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.utils import record_function_or_nullcontext
 from vllm.v1.worker.gpu.input_batch import InputBatch
 
+PP_POSITIONS_KEY = "pp_positions"
 
-@dataclass
+
+@dataclass(slots=True)
 class PendingRecv:
     """Per-step slot data for a deferred postprocess on the main stream."""
 
@@ -112,7 +116,15 @@ class PPHandler:
         self.broadcast_group = get_pp_group().make_sibling_device_group(
             group_desc="pp_broadcast"
         )
-        self.aux_hidden_state_relay_keys: tuple[str, ...] = ()
+        # Aux hidden states taken by earlier stages, and by this non-last stage.
+        self.upstream_aux_keys: tuple[str, ...] = ()
+        self.local_aux_keys: tuple[str, ...] = ()
+        self.num_aux_hidden_states = 0
+        # Whether positions depend on encoder outputs, which only the first
+        # stage has, so later stages use the first stage's positions.
+        self.relay_positions = False
+        # The intermediate tensors this stage receives sharded across TP ranks.
+        self.sequence_parallel: frozenset[str] = frozenset()
         # Synthetic warmup batches discard outputs. Keep their side-stream
         # sampled-token traffic from overlapping the next activation transfer.
         self.disabled = False
@@ -124,32 +136,197 @@ class PPHandler:
         self.req_idx_gen_np[req_idx] += 1
 
     def configure_aux_hidden_state_relay(self, model: torch.nn.Module) -> None:
-        from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
-            aux_hidden_state_relay_keys,
-        )
+        from vllm.model_executor.models.interfaces import get_eagle_decoder
 
-        self.aux_hidden_state_relay_keys = aux_hidden_state_relay_keys(model)
+        decoder = get_eagle_decoder(model)
+        assert decoder is not None
+        self.upstream_aux_keys, self.local_aux_keys = (
+            decoder.aux_hidden_state_slot_keys()
+        )
+        self.num_aux_hidden_states = len(decoder.aux_hidden_state_layers)
 
     def relay_aux_hidden_states(
         self,
         intermediate_tensors: IntermediateTensors | None,
         output_intermediate_tensors: IntermediateTensors,
     ) -> IntermediateTensors:
-        if not self.aux_hidden_state_relay_keys:
+        """Forward earlier stages' aux hidden states next to this stage's."""
+        missing = [
+            key
+            for key in self.local_aux_keys
+            if key not in output_intermediate_tensors.tensors
+        ]
+        if missing:
+            raise RuntimeError(
+                f"The model did not send aux hidden states {missing} to the next "
+                "PP stage; its forward must add pack_local_aux_hidden_states() "
+                "to the IntermediateTensors it returns."
+            )
+        if not self.upstream_aux_keys:
             return output_intermediate_tensors
         assert intermediate_tensors is not None
         return IntermediateTensors(
             output_intermediate_tensors.tensors
-            | {
-                key: intermediate_tensors[key]
-                for key in self.aux_hidden_state_relay_keys
+            | {key: intermediate_tensors[key] for key in self.upstream_aux_keys}
+        )
+
+    def allocate_intermediate_tensors(
+        self,
+        model: torch.nn.Module,
+        dtype: torch.dtype,
+        max_num_tokens: int,
+        num_position_dims: int,
+    ) -> IntermediateTensors:
+        """What a non-first stage receives: the intermediate tensors its model
+        declares, as it allocates them, plus the positions the first stage
+        relays and the aux hidden states earlier stages take."""
+        tensors = model.make_empty_intermediate_tensors(
+            max_num_tokens, dtype, self.device
+        )
+        # A model declares a tensor sequence parallel by allocating one TP
+        # rank's rows of it.
+        rows = {k: t.shape[0] for k, t in tensors.items()}
+        self.sequence_parallel = frozenset(
+            k for k, n in rows.items() if n != max_num_tokens
+        )
+        if self.sequence_parallel:
+            sp_rows = cdiv(max_num_tokens, get_tp_group().world_size)
+            assert all(rows[k] == sp_rows for k in self.sequence_parallel), (
+                f"Intermediate tensors of {rows} rows for {max_num_tokens} tokens"
+            )
+        if self.relay_positions:
+            tensors[PP_POSITIONS_KEY] = torch.zeros(
+                (max_num_tokens, num_position_dims),
+                dtype=torch.int64,
+                device=self.device,
+            )
+        if self.upstream_aux_keys:
+            from vllm.model_executor.models.interfaces import get_eagle_decoder
+
+            decoder = cast(torch.nn.Module, get_eagle_decoder(model))
+            for key in self.upstream_aux_keys:
+                tensors[key] = torch.zeros(
+                    (max_num_tokens, decoder.config.hidden_size),
+                    dtype=decoder.aux_hidden_state_dtype or dtype,
+                    device=self.device,
+                )
+        return tensors
+
+    def send_positions(
+        self, output_intermediate_tensors: IntermediateTensors, positions: torch.Tensor
+    ) -> IntermediateTensors:
+        """Add this step's positions to the tensors sent to the next stage."""
+        if not self.relay_positions:
+            return output_intermediate_tensors
+        # Token-major, since IntermediateTensors are sliced along dim 0.
+        token_major = positions.movedim(-1, 0).contiguous()
+        return IntermediateTensors(
+            output_intermediate_tensors.tensors | {PP_POSITIONS_KEY: token_major}
+        )
+
+    def receive_positions(
+        self,
+        intermediate_tensors: IntermediateTensors,
+        positions: torch.Tensor,
+        num_tokens: int,
+    ) -> None:
+        """Overwrite the locally prepared positions with the first stage's."""
+        if not self.relay_positions:
+            return
+        received = intermediate_tensors[PP_POSITIONS_KEY][:num_tokens]
+        positions[..., :num_tokens].copy_(received.movedim(0, -1))
+
+    def intermediate_tensor_inputs(
+        self, persistent: IntermediateTensors, num_tokens: int
+    ) -> IntermediateTensors:
+        """Views of the persistent intermediate tensors for a batch padded to
+        `num_tokens`: `cdiv(num_tokens, tp_size)` rows of the sequence-parallel
+        ones."""
+        sp_rows = cdiv(num_tokens, get_tp_group().world_size)
+        return IntermediateTensors(
+            {
+                k: v[: sp_rows if k in self.sequence_parallel else num_tokens]
+                for k, v in persistent.items()
             }
         )
 
+    def copy_received(
+        self,
+        persistent: IntermediateTensors,
+        received: IntermediateTensors,
+        num_tokens: int,
+        num_tokens_padded: int,
+    ) -> None:
+        """Copy the received tokens into the persistent intermediate tensors.
+
+        The previous stage sends the first `num_tokens` rows of each tensor, so
+        every TP rank receives `min(cdiv(padded, tp_size), num_tokens)` rows of a
+        sequence-parallel one, `padded` being that stage's padded batch size.
+        Where that differs from this stage's count, every TP rank sees it and
+        the rows are re-split for this stage's padding."""
+        tp = get_tp_group()
+        sp_rows = cdiv(num_tokens_padded, tp.world_size)
+        for k, dst in persistent.items():
+            src = received[k]
+            if k not in self.sequence_parallel:
+                src = src[:num_tokens]
+            elif src.shape[0] != min(sp_rows, num_tokens):
+                # The previous stage padded the batch to another size.
+                src = tp.all_gather(src, 0)[:num_tokens]
+                src = src[tp.rank_in_group * sp_rows :][:sp_rows]
+            # Some PP transports receive into the persistent tensors.
+            if src.data_ptr() != dst.data_ptr():
+                dst[: src.shape[0]].copy_(src)
+
+    def prepare_intermediate_tensors(
+        self,
+        persistent: IntermediateTensors,
+        received: IntermediateTensors | None,
+        positions: torch.Tensor,
+        input_batch: InputBatch,
+    ) -> IntermediateTensors:
+        """The model's intermediate tensors for this step: what the previous
+        stage sent (nothing in dummy runs) copied into the persistent tensors,
+        as views for the padded batch. CUDA graph padding can differ between
+        stages, so only the unpadded tokens are copied."""
+        if received is not None:
+            num_tokens = input_batch.num_tokens
+            self.copy_received(
+                persistent, received, num_tokens, input_batch.num_tokens_after_padding
+            )
+            self.receive_positions(received, positions, num_tokens)
+        return self.intermediate_tensor_inputs(
+            persistent, input_batch.num_tokens_after_padding
+        )
+
+    def add_upstream_aux_hidden_states(
+        self,
+        intermediate_tensors: IntermediateTensors | None,
+        model_output: torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]],
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        """Turn the last stage's model output, which carries only the aux hidden
+        states this stage took, into the full list the speculator reads. Call it
+        once per forward."""
+        if isinstance(model_output, tuple):
+            hidden_states, aux_hidden_states = model_output
+        else:
+            hidden_states, aux_hidden_states = model_output, []
+        if self.upstream_aux_keys:
+            assert intermediate_tensors is not None
+            aux_hidden_states = [
+                intermediate_tensors[key] for key in self.upstream_aux_keys
+            ] + aux_hidden_states
+        if len(aux_hidden_states) != self.num_aux_hidden_states:
+            raise RuntimeError(
+                f"The last PP stage has {len(aux_hidden_states)} aux hidden states "
+                f"for {self.num_aux_hidden_states} requested layers; the model's "
+                "forward must take them at global layer indices."
+            )
+        return hidden_states, aux_hidden_states
+
     def get_prev_sampled_outputs(self) -> dict[str, torch.Tensor | None] | None:
         """Consume the entry from pp_size steps ago and wait for its recv event,
-        then filter out entries whose request was freed since `receive`.
-        """
+        then filter out entries whose request was freed since `receive`."""
         if not self.queue:
             return None
         slot = self.queue.popleft()
@@ -213,23 +390,6 @@ class PPHandler:
             proposed_tokens=proposed_tokens,
             idx_mapping=idx_mapping,
         )
-
-    def broadcast_drafts(
-        self, draft_tokens: torch.Tensor, input_batch: InputBatch
-    ) -> None:
-        """Broadcast draft proposals so non-last ranks can embed real token ids."""
-        assert self.is_last_rank
-        if compute_need_sampled_mask(input_batch) is None:
-            return
-        with torch.cuda.stream(self.broadcast_stream):
-            self.broadcast_stream.wait_stream(self.main_stream)
-            send = draft_tokens[input_batch.idx_mapping].contiguous()
-            # Must record the idx_mapping tensor since it was allocated
-            # on the main stream.
-            input_batch.idx_mapping.record_stream(self.broadcast_stream)
-            torch.distributed.broadcast(
-                send, src=self.last_rank, group=self.broadcast_group
-            )
 
     def receive(self, input_batch: InputBatch) -> bool:
         """Returns True iff sampled tokens need to be gathered from *all*

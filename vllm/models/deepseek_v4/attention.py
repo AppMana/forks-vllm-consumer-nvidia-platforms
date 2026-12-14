@@ -62,8 +62,12 @@ from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.utils.quant_utils import kFp8Dynamic128Sym
 from vllm.model_executor.models.utils import extract_layer_index
+from vllm.models.deepseek_v4.common.grouped_wo_a import DeepseekV4GroupedWoA
 from vllm.models.deepseek_v4.common.rope import build_deepseek_v4_rope
-from vllm.models.deepseek_v4.compressor import DeepseekCompressor
+from vllm.models.deepseek_v4.compressor import (
+    DeepseekCompressor,
+    dsv4_swa_replay_enabled,
+)
 from vllm.transformers_utils.configs.dsv4.kernel_config import (
     activate_kernel_config,
     resolve_kernel_config_from_hf_config,
@@ -81,8 +85,9 @@ from vllm.v1.attention.backends.mla.indexer import (
     get_max_prefill_buffer_size,
 )
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekV4SWACache
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
-    KVCacheSpec,
+    KVCacheLayerConfig,
     MLAAttentionSpec,
     get_kv_quant_mode,
 )
@@ -129,7 +134,7 @@ def use_compilation_safe_attn_gemm_overlap(num_tokens: int) -> bool:
     """Use auxiliary GEMM streams only outside a torch-compiled region.
 
     Explicit stream/event orchestration inside the compiled model body can be
-    reordered across the graph break before ``attention_impl``. Keep the
+    reordered across the graph break before `attention_impl`. Keep the
     compiled path sequential; the eager attention implementation retains its
     own safe overlap after the break.
     """
@@ -140,7 +145,7 @@ def use_compilation_safe_attn_gemm_overlap(num_tokens: int) -> bool:
 
 
 @triton.jit
-def _fill_short_context_topk_indices(
+def fill_short_context_topk_indices(
     output,
     positions,
     TOP_K: tl.constexpr,
@@ -163,14 +168,14 @@ def _resolve_dsv4_kv_cache_dtype(
     kv_cache_dtype: str,
     cache_config: CacheConfig | None,
 ) -> tuple[str, torch.dtype]:
-    """Map ``(layout, --kv-cache-dtype)`` to ``(cache_dtype_str, torch_dtype)``.
+    """Map `(layout, --kv-cache-dtype)` to `(cache_dtype_str, torch_dtype)`.
 
     Both layouts are paged; they differ in the per-token block format. The
-    ``fp8_ds_mla`` format is UE8M0 block-scaled fp8 packed as ``uint8`` (the
-    canonical ``fp8_ds_mla`` string is written back onto ``cache_config`` so the
-    page-size specs pick the 576B per-token slot). ``int8_ds_mla`` is signed
-    int8 rows plus fp32 row scales packed in a ``uint8`` backing tensor. Plain
-    row backends store each token's KV row in its element dtype: bf16 or
+    `fp8_ds_mla` format is UE8M0 block-scaled fp8 packed as `uint8` (the
+    canonical `fp8_ds_mla` string is written back onto `cache_config` so the
+    page-size specs pick the 576B per-token slot). `int8_ds_mla` is signed
+    int8 rows plus fp32 row scales packed in a `uint8` backing tensor. Plain-row
+    backends store each token's KV row in its element dtype: bf16 or
     per-tensor FP8 E4M3.
     """
     if kv_cache_dtype == "int8_ds_mla":
@@ -216,12 +221,12 @@ def resolve_layer_compress_ratio(config, layer_id: int) -> tuple[int, bool]:
 class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
     """DeepseekV4 MLA attention layer.
 
-    The platform-specific sparse-MLA forward (``forward_mqa`` /
-    ``get_padded_num_q_heads`` / ``_o_proj`` / ``backend_cls``) is provided by a
-    subclass: ``DeepseekV4FlashMLAAttention`` /
-    ``DeepseekV4FlashInferSM120Attention`` /
-    ``DeepseekV4FlashInferMLAAttention`` (CUDA) or
-    ``DeepseekV4ROCMAiterMLAAttention`` (ROCm), selected by the platform-specific
+    The platform-specific sparse-MLA forward (`forward_mqa` /
+    `get_padded_num_q_heads` / `_o_proj` / `backend_cls`) is provided by a
+    subclass — `DeepseekV4FlashMLAAttention` /
+    `DeepseekV4FlashInferSM120Attention` /
+    `DeepseekV4FlashInferMLAAttention` (CUDA) or
+    `DeepseekV4ROCMAiterMLAAttention` (ROCm) — selected by the platform-specific
     deepseek_v4 model module. The base is never instantiated directly.
     """
 
@@ -245,9 +250,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         """Q head count the q/output buffers are allocated at.
 
         The layer allocates the q/output buffers at
-        ``[N, get_padded_num_q_heads(n_local_heads), head_dim]``. Must satisfy
-        ``result >= num_heads``. Backends with no padding constraint return
-        ``num_heads``.
+        `[N, get_padded_num_q_heads(n_local_heads), head_dim]`. Must satisfy
+        `result >= num_heads`. Backends with no padding constraint return
+        `num_heads`.
         """
         raise NotImplementedError
 
@@ -259,7 +264,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         positions: torch.Tensor,
         output: "torch.Tensor | QuantizedActivation",
     ) -> None:
-        """Platform-specific sparse MLA forward; writes attention into ``output``."""
+        """Platform-specific sparse MLA forward; writes attention into `output`."""
         raise NotImplementedError
 
     @abstractmethod
@@ -268,8 +273,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
     ) -> torch.Tensor:
         """Inverse-RoPE + wo_a + wo_b output projection (platform-specific).
 
-        ``o`` is the live heads of the bf16 attention output, or the
-        QuantizedActivation of a layer whose ``_alloc_attn_out`` returns one.
+        `o` is the live heads of the bf16 attention output, or the
+        QuantizedActivation of a layer whose `_alloc_attn_out` returns one.
         """
         raise NotImplementedError
 
@@ -353,9 +358,10 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         )
 
         self.kv_norm = RMSNorm(self.head_dim, self.eps)
-        self.wo_a = ColumnParallelLinear(
+        self.wo_a = DeepseekV4GroupedWoA(
             self.n_heads * self.head_dim // self.n_groups,
             self.n_groups * self.o_lora_rank,
+            n_groups=self.n_groups,
             bias=False,
             quant_config=quant_config,
             return_bias=False,
@@ -406,13 +412,6 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 aux_stream=indexer_aux_stream,
             )
 
-        self._prepare_and_attn_fn = self._prepare_and_attn
-        if not vllm_config.use_v2_model_runner:
-            # MRV1's piecewise capture only tolerates the wide eager region: with
-            # the narrow one the attention input preparation stays in the captured
-            # graph and MRV1 produces garbage (#51430).
-            self._prepare_and_attn_fn = self._prepare_and_attn_eager
-
         self.aux_stream_list = aux_stream_list
         # [0]: GEMM start / post-GEMM event0. [1..3]: GEMM done events;
         # [1] doubles as post-GEMM event1. Reuse is safe: GEMM fully joins
@@ -439,6 +438,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             prefix=f"{prefix}.swa_cache",
             cache_config=cache_config,
             backend_cls=self.swa_backend_cls,
+            bounded_replay=dsv4_swa_replay_enabled(vllm_config),
         )
 
         # Register with compilation context for metadata lookup.
@@ -577,8 +577,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         # for every batch with all guards dropped. The custom op executes
         # this Python at runtime; under breakable CUDA graph capture it is
         # also where the capture breaks. Inside the op, the layer dispatches
-        # through _prepare_and_attn_fn, which keeps upstream's model-runner
-        # version selection.
+        # through _prepare_and_attn.
         torch.ops.vllm.deepseek_v4_attention(
             hidden_states,
             qr,
@@ -599,12 +598,12 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
     def _alloc_attn_out(
         self, num_tokens: int, hidden_states: torch.Tensor
     ) -> "torch.Tensor | QuantizedActivation":
-        """The buffer ``forward_mqa`` fills.
+        """The buffer `forward_mqa` fills.
 
-        A bf16 ``[num_tokens, padded_heads, head_dim]`` buffer by default, whose
-        padding heads are sliced off before ``_o_proj``. A layer whose kernel
+        A bf16 `[num_tokens, padded_heads, head_dim]` buffer by default, whose
+        padding heads are sliced off before `_o_proj`. A layer whose kernel
         also does the inverse RoPE and the FP8 cast returns a
-        QuantizedActivation instead and gets it back in ``_o_proj`` whole.
+        QuantizedActivation instead and gets it back in `_o_proj` whole.
         """
         return torch.empty(
             (num_tokens, self.padded_heads, self.head_dim),
@@ -617,8 +616,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
         """Split the fused q-lora / kv projection and RMSNorm both halves.
 
-        ``qr_scale`` is None on the shared path. The ROCm subclass returns
-        a pre-quantized fp8 ``qr`` together with its per-1x128 fp32 scales,
+        `qr_scale` is None on the shared path. The ROCm subclass returns
+        a pre-quantized fp8 `qr` together with its per-1x128 fp32 scales,
         which the downstream wq_b projections consume directly.
         """
         qr, kv = qr_kv.split([self.q_lora_rank, self.head_dim], dim=-1)
@@ -630,36 +629,6 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             self.eps,
         )
         return qr, None, kv
-
-    @eager_break_during_capture
-    def _prepare_and_attn_eager(
-        self,
-        hidden_states: torch.Tensor,
-        qr: torch.Tensor,
-        kv: torch.Tensor,
-        qr_scale: torch.Tensor | None,
-        kv_score: torch.Tensor,
-        indexer_kv_score: torch.Tensor,
-        indexer_weights: torch.Tensor,
-        positions: torch.Tensor,
-        o_padded: "torch.Tensor | QuantizedActivation",
-    ) -> None:
-        """Wide eager region: the whole of ``_prepare_and_attn`` runs eagerly.
-
-        The nested ``_sparse_indexer_and_attn`` break runs inline, since
-        ``add_eager`` clears ``_capturing`` before invoking this.
-        """
-        self._prepare_and_attn(
-            hidden_states,
-            qr,
-            kv,
-            qr_scale,
-            kv_score,
-            indexer_kv_score,
-            indexer_weights,
-            positions,
-            o_padded,
-        )
 
     def _prepare_and_attn(
         self,
@@ -793,7 +762,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
     ) -> torch.Tensor:
         """Project the q-lora input to the query heads.
 
-        ``qr_scale`` is only set by the ROCm fused path, where ``qr`` is
+        `qr_scale` is only set by the ROCm fused path, where `qr` is
         already fp8-quantized with per-1x128 scales and must bypass the
         linear's internal re-quantization (apply_weights would quantize
         the fp8 input again).
@@ -829,11 +798,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             compressor = self.compressor
 
             def compressor_kv_score() -> torch.Tensor:
-                return torch.mm(
-                    hidden_states,
-                    compressor.fused_wkv_wgate.weight.T,
-                    out_dtype=torch.float32,
-                )
+                return compressor.fused_wkv_wgate(hidden_states)
 
             aux_fns[0] = compressor_kv_score
 
@@ -846,11 +811,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 return weights
 
             def indexer_compressor_kv_score() -> torch.Tensor:
-                return torch.mm(
-                    hidden_states,
-                    indexer.compressor.fused_wkv_wgate.weight.T,
-                    out_dtype=torch.float32,
-                )
+                return indexer.compressor.fused_wkv_wgate(hidden_states)
 
             aux_fns[1] = indexer_weights_proj
             aux_fns[2] = indexer_compressor_kv_score
@@ -879,7 +840,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         qr_scale: torch.Tensor | None = None,
         out_scale: torch.Tensor | None = None,
     ) -> None:
-        """Body of the opaque ``deepseek_v4_attention`` custom op."""
+        """Body of the opaque `deepseek_v4_attention` custom op."""
         if not isinstance(get_forward_context().attn_metadata, dict):
             # Profile/dummy runs may intentionally omit attention metadata
             # to skip attention while still exercising the surrounding model.
@@ -896,7 +857,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 orig_shape=out.shape,
                 quant_key=kFp8Dynamic128Sym,
             )
-        self._prepare_and_attn_fn(
+        self._prepare_and_attn(
             hidden_states,
             qr,
             kv,
@@ -1059,7 +1020,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
     def get_attn_backend(self) -> type[AttentionBackend]:
         return self.backend_cls
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
         if (
             self.compress_ratio <= 1
         ):  # SWA part. Allocated separately as DeepseekV4SWACache.
@@ -1069,7 +1030,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         # rows use natural element-size pages.
         uses_fp8_ds_mla_layout = self.kv_cache_dtype == "fp8_ds_mla"
         uses_int8_ds_mla_layout = self.kv_cache_dtype == "int8_ds_mla"
-        return MLAAttentionSpec(
+        spec = MLAAttentionSpec(
             block_size=vllm_config.cache_config.block_size,
             num_kv_heads=1,
             max_tp_shards=1,
@@ -1089,6 +1050,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             if uses_fp8_ds_mla_layout
             else (528 if uses_int8_ds_mla_layout else None),
         )
+        return FullAttentionManager.layer_config(spec)
 
 
 class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
@@ -1116,11 +1078,11 @@ class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
         # [B, H=1, N, C] -> [B, N, C]
         self.kv_cache = kv_cache.squeeze(1)
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
         # head_dim already carries the fp8 scale padding
         # tokens_per_state=1 for V3.2, >1 for DeepseekV4; same cache layout.
         uses_fp8_ds_mla_layout = vllm_config.cache_config.cache_dtype == "fp8_ds_mla"
-        return MLAAttentionSpec(
+        spec = MLAAttentionSpec(
             block_size=self.cache_config.block_size,
             num_kv_heads=1,
             max_tp_shards=1,
@@ -1130,6 +1092,7 @@ class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
             # 576B for FlashMLA packing; 512B for FlashInfer sparse (#44577).
             alignment=576 if uses_fp8_ds_mla_layout else 512,
         )
+        return FullAttentionManager.layer_config(spec)
 
     def forward(self): ...
 
@@ -1363,7 +1326,7 @@ class DeepseekV4Indexer(nn.Module):
                     + indexer_metadata.num_prefill_tokens
                 )
                 if num_tokens > 0:
-                    _fill_short_context_topk_indices[(num_tokens,)](
+                    fill_short_context_topk_indices[(num_tokens,)](
                         self.topk_indices_buffer,
                         positions,
                         TOP_K=self.topk_tokens,
@@ -1403,8 +1366,8 @@ class DeepseekV4Indexer(nn.Module):
     ) -> torch.Tensor:
         """Project the q-lora input to the indexer query heads.
 
-        Same bypass as ``DeepseekV4Attention._wq_b_proj``: on ROCm the fused
-        norm path hands over pre-quantized fp8 ``qr`` with per-1x128 scales,
+        Same bypass as `DeepseekV4Attention._wq_b_proj`: on ROCm the fused
+        norm path hands over pre-quantized fp8 `qr` with per-1x128 scales,
         so the linear's internal re-quantization must be skipped.
         """
         if qr_scale is None:

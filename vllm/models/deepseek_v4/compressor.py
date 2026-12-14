@@ -9,6 +9,7 @@ from torch import nn
 
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.forward_context import get_forward_context
+from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
@@ -37,12 +38,27 @@ from vllm.v1.attention.backend import (
     MultipleOf,
 )
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
-from vllm.v1.kv_cache_interface import (
-    CircularBufferSpec,
-    KVCacheSpec,
-    MLAAttentionSpec,
-    SlidingWindowMLASpec,
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    SlidingWindowManager,
 )
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheLayerConfig,
+    MLAAttentionSpec,
+)
+
+logger = init_logger(__name__)
+
+
+@dataclass(frozen=True, kw_only=True)
+class CompressorRingSpec(AttentionSpec):
+    num_ring_blocks: int = 1
+
+    @property
+    def ring_capacity(self) -> int:
+        return self.block_size * self.num_ring_blocks
+
 
 _C128_RATIO = 128
 # The C4 overlap compresses the previous group together with the open one, so
@@ -85,9 +101,8 @@ def _compressor_ring_capacity(
         return None
     if compress_ratio == _C128_RATIO:
         return _c128_ring_capacity(num_speculative_tokens)
-    if (
-        vllm_config.cache_config.enable_prefix_caching
-        and not vllm_config.use_v2_model_runner
+    if vllm_config.cache_config.enable_prefix_caching and not getattr(
+        vllm_config, "use_v2_model_runner", True
     ):
         return None
     return _c4_ring_capacity(num_speculative_tokens)
@@ -224,7 +239,7 @@ def build_c128_ring_metadata(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Map compressor rows to a per-request ring and select the saved suffix.
 
-    The ring holds ``capacity`` rows in ``capacity // block_size`` blocks of
+    The ring holds `capacity` rows in `capacity // block_size` blocks of
     the request's block table row (one block by default).
     """
     if block_size is None:
@@ -287,7 +302,7 @@ def _ring_stage_num_blocks(
     max_num_tokens: int, max_num_reqs: int, window: int, block_size: int
 ) -> int:
     """Stage blocks for one step: each request stages its chunk and the
-    ``window - 1`` rows before it, from the block holding the first of them."""
+    `window - 1` rows before it, from the block holding the first of them."""
     return cdiv(max_num_tokens + max_num_reqs * (window - 1), block_size) + (
         2 * max_num_reqs
     )
@@ -368,9 +383,9 @@ def build_ring_stage_metadata(
 ) -> None:
     """Paged-state addressing of one step's staged rows.
 
-    Request ``r`` stages logical blocks ``[lo, lo + count)`` (its chunk and the
-    ``window - 1`` rows before it) at stage blocks ``[base, base + count)``;
-    ``out_block_table[r, lo + j] = base + j``, and ``out_slots`` maps each
+    Request `r` stages logical blocks `[lo, lo + count)` (its chunk and the
+    `window - 1` rows before it) at stage blocks `[base, base + count)`;
+    `out_block_table[r, lo + j] = base + j`, and `out_slots` maps each
     chunk row to its stage slot (-1 for padding). The compressor kernels then
     read the stage exactly as they read the paged state.
     """
@@ -424,7 +439,7 @@ def _stage_ring_history_kernel(
     COMPRESS_RATIO: tl.constexpr,
     COLS: tl.constexpr,
 ):
-    """Copy the ``WINDOW - 1`` ring rows before a chunk into its stage."""
+    """Copy the `WINDOW - 1` ring rows before a chunk into its stage."""
     req = tl.program_id(0)
     offset = tl.program_id(1)
     query_start = tl.load(query_start_loc_ptr + req)
@@ -473,7 +488,7 @@ def stage_ring_history(
     block_size: int,
     compress_ratio: int,
 ) -> None:
-    """Copy each request's ``window - 1`` ring rows before its chunk into the
+    """Copy each request's `window - 1` ring rows before its chunk into the
     stage, for requests whose chunk holds a compression boundary."""
     row_width = ring_cache.shape[-1]
     _stage_ring_history_kernel[(ring_stage.lo.shape[0], ring_stage.window - 1)](
@@ -501,7 +516,7 @@ def stage_ring_history(
 @dataclass
 class RingStage:
     """One step's staged rows for the Triton compressor kernels (see
-    ``CompressorStateCache.stage``): the stage is addressed like the paged
+    `CompressorStateCache.stage`): the stage is addressed like the paged
     state, so the unchanged paged kernels compress from it."""
 
     block_table: torch.Tensor  # [num_reqs, width] stage block per logical block
@@ -509,6 +524,52 @@ class RingStage:
     base: torch.Tensor  # [num_reqs] first stage block of each request
     lo: torch.Tensor  # [num_reqs] first staged logical block of each request
     window: int
+
+
+def dsv4_swa_replay_enabled(vllm_config: VllmConfig) -> bool:
+    """Whether DeepSeek-V4 rebuilds its sliding-window state by replay.
+
+    ROCm only, and only when the KV connector asks for it (UMBP with
+    `rebuild_sliding_window: true`): the SWA cache and compressor states then
+    stay out of prefix caching, so the connector stores just the compressed KV
+    and the scheduler recomputes the last window of every hit. The ROCm sparse
+    SWA metadata clamps the window at `replay_start`. Unlike DeepSeek-V4.1,
+    V4 needs about `sliding_window * num_layers` replayed tokens for an exact
+    window state, so the one-window replay is an approximation.
+    """
+    if not current_platform.is_rocm():
+        return False
+    kv_transfer_config = vllm_config.kv_transfer_config
+    if kv_transfer_config is None:
+        return False
+    from vllm.distributed.kv_transfer.kv_connector.factory import (
+        KVConnectorFactory,
+    )
+
+    connector_cls = KVConnectorFactory.get_connector_class(kv_transfer_config)
+    if not connector_cls.requests_sliding_window_replay(kv_transfer_config):
+        return False
+    blockers = []
+    if not vllm_config.cache_config.swa_bounded_replay:
+        blockers.append("--no-swa-bounded-replay")
+    if vllm_config.parallel_config.prefill_context_parallel_size > 1:
+        blockers.append("prefill context parallelism")
+    if blockers:
+        logger.warning_once(
+            "DeepSeek-V4 SWA bounded replay: disabled (%s); %s stores every "
+            "KV cache group, including the sliding-window cache and "
+            "compressor states.",
+            ", ".join(blockers),
+            kv_transfer_config.kv_connector,
+        )
+        return False
+    logger.info_once(
+        "DeepSeek-V4 SWA bounded replay: enabled; %s stores the compressed KV "
+        "only, and the sliding-window cache and compressor states stay out of "
+        "prefix caching and are rebuilt by recomputing each hit's last window.",
+        kv_transfer_config.kv_connector,
+    )
+    return True
 
 
 def _prefer_two_stage_compressor() -> bool:
@@ -575,18 +636,13 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        assert isinstance(
-            self.kv_cache_spec,
-            SlidingWindowMLASpec | MLAAttentionSpec | CircularBufferSpec,
-        )
-        mla_spec = cast(
-            SlidingWindowMLASpec | MLAAttentionSpec | CircularBufferSpec,
-            self.kv_cache_spec,
-        )
-        self.block_size = mla_spec.block_size
-        self.is_circular = isinstance(mla_spec, CircularBufferSpec)
+        assert isinstance(self.kv_cache_spec, MLAAttentionSpec | CompressorRingSpec)
+        self.block_size = self.kv_cache_spec.block_size
+        self.is_circular = isinstance(self.kv_cache_spec, CompressorRingSpec)
         self.ring_capacity = (
-            mla_spec.ring_capacity if isinstance(mla_spec, CircularBufferSpec) else None
+            self.kv_cache_spec.ring_capacity
+            if isinstance(self.kv_cache_spec, CompressorRingSpec)
+            else None
         )
         max_num_batched_tokens = (
             self.vllm_config.scheduler_config.max_num_batched_tokens
@@ -609,7 +665,10 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
         # A ring spread over several blocks is the Triton layout: the step's
         # rows are staged and compressed by the paged kernels.
         self.stage_window: int | None = None
-        if isinstance(mla_spec, CircularBufferSpec) and mla_spec.num_ring_blocks > 1:
+        if (
+            isinstance(self.kv_cache_spec, CompressorRingSpec)
+            and self.kv_cache_spec.num_ring_blocks > 1
+        ):
             forward_context = self.vllm_config.compilation_config.static_forward_context
             windows = {
                 forward_context[name].sliding_window for name in self.layer_names
@@ -762,7 +821,7 @@ class CompressorStateCache(torch.nn.Module, AttentionLayerBase):
     def allocate_stage(self, vllm_config: VllmConfig) -> None:
         """A Triton ring keeps only the rows later steps read. The step's own
         rows go to a stage addressed like the paged state, so the paged kernels
-        compress from it unchanged (see ``RingStage``). Allocated with the
+        compress from it unchanged (see `RingStage`). Allocated with the
         model, so memory profiling counts it."""
         scheduler_config = vllm_config.scheduler_config
         self._stage_blocks = _ring_stage_num_blocks(
@@ -792,48 +851,63 @@ class CompressorStateCache(torch.nn.Module, AttentionLayerBase):
                 (block_stride, self.state_dim, 1),
             )
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
         capacity = _compressor_ring_capacity(
             self.compress_ratio, self.head_dim, vllm_config
         )
         if capacity is not None and _uses_cutedsl_compressor(self.head_dim):
-            return CircularBufferSpec(
+            ring_spec = CompressorRingSpec(
                 block_size=capacity,
                 num_kv_heads=1,
+                max_tp_shards=1,
                 head_size=self.state_dim,
                 head_size_v=0,
                 dtype=self.dtype,
             )
+            return CircularBufferManager.layer_config(ring_spec)
         if capacity is not None:
             # The ring is spread over blocks of the paged state's size, so it
             # packs into the pool slot the attention groups already need; a
             # single-block C128 ring (1 MiB with a speculative step) would
             # widen every block of a few-layer rank. The C4 overlap reads the
             # group before a prefix hit, which the scheduler replays.
-            return CircularBufferSpec(
+            num_ring_blocks = capacity // self.block_size
+            replay_tokens = self.sliding_window - self.compress_ratio
+            ring_spec = CompressorRingSpec(
                 block_size=self.block_size,
-                num_ring_blocks=capacity // self.block_size,
-                replay_tokens=self.sliding_window - self.compress_ratio,
+                num_ring_blocks=num_ring_blocks,
                 num_kv_heads=1,
+                max_tp_shards=1,
                 head_size=self.state_dim,
                 head_size_v=0,
                 dtype=self.dtype,
+            )
+            return CircularBufferManager.layer_config(
+                ring_spec,
+                num_ring_blocks=num_ring_blocks,
+                replay_tokens=replay_tokens,
             )
         # This cache stores FP32 compressor state, not packed MLA KV rows.
         # Keep the physical page aligned with the cache it overlays, but do
         # not select that cache's packed row-size formula.
         uses_fp8_ds_mla_layout = vllm_config.cache_config.cache_dtype == "fp8_ds_mla"
         uses_int8_ds_mla_layout = vllm_config.cache_config.cache_dtype == "int8_ds_mla"
-        return SlidingWindowMLASpec(  # only has one vector instead of K + V
+        spec = MLAAttentionSpec(  # only has one vector instead of K + V
             block_size=self.block_size,
             num_kv_heads=1,
             max_tp_shards=1,
             head_size=self.state_dim,
             dtype=self.dtype,
-            sliding_window=self.sliding_window,
             alignment=576
             if uses_fp8_ds_mla_layout
             else (528 if uses_int8_ds_mla_layout else 512),
+        )
+        return SlidingWindowManager.layer_config(
+            spec,
+            sliding_window=self.sliding_window,
+            # The SWA replay (>= 128 tokens from a 256-aligned hit) rewrites
+            # the C4 overlap and any partial C128 group before they are read.
+            rebuilt_by_replay=dsv4_swa_replay_enabled(vllm_config),
         )
 
     def forward(self): ...
@@ -842,13 +916,21 @@ class CompressorStateCache(torch.nn.Module, AttentionLayerBase):
         return CompressorBackend
 
 
+class DeepseekV4CompressorKVScoreLinear(MergedColumnParallelLinear):
+    """Fused `wkv`/`wgate` projection with the FP32 output the compressor
+    state accumulates in."""
+
+    def forward(self, input_: torch.Tensor) -> torch.Tensor:
+        return torch.mm(input_, self.weight.T, out_dtype=torch.float32)
+
+
 class DeepseekCompressor(nn.Module):
     """DeepSeek V4 KV/score compressor.
 
     Owns the linear / norm / state-cache / ape state and the shared forward
     prologue (kv/score split, save_partial_states launch). The
     compress → norm → RoPE → store step is dispatched to a triton kernel
-    (``compress_norm_rope_store_triton``) by default, except for the NVIDIA
+    (`compress_norm_rope_store_triton`) by default, except for the NVIDIA
     head_dim=512 path which uses the CuTeDSL compressor kernels for better
     performance.
     """
@@ -868,7 +950,6 @@ class DeepseekCompressor(nn.Module):
         self.compress_ratio = compress_ratio
         self.hidden_size = hidden_size
         self.head_dim = head_dim
-        self.rotate = rotate
         self.prefix = prefix
         self.k_cache_prefix = k_cache_prefix
         self.use_fp4_cache = use_fp4_cache
@@ -913,7 +994,14 @@ class DeepseekCompressor(nn.Module):
             requires_grad=False,
         )
 
-        self.fused_wkv_wgate = MergedColumnParallelLinear(
+        # CPU packs the weight for its GEMM and frees the raw copy, so it keeps
+        # the quant-method forward and upcasts the BF16 output itself.
+        kv_score_linear = (
+            MergedColumnParallelLinear
+            if current_platform.is_cpu()
+            else DeepseekV4CompressorKVScoreLinear
+        )
+        self.fused_wkv_wgate = kv_score_linear(
             self.hidden_size,
             [self.coff * self.head_dim, self.coff * self.head_dim],
             bias=False,
@@ -1216,7 +1304,7 @@ class DeepseekCompressor(nn.Module):
         # - applied to LAST rope_head_dim elements of head_dim
         # - position used: (positions // compress_ratio) * compress_ratio
         cos_sin_cache = rotary_emb.cos_sin_cache
-        k_cache_metadata = cast(Any, attn_metadata[self.k_cache_prefix])
+        k_cache_metadata = attn_metadata[self.k_cache_prefix]
         k_cache_layer = self._static_forward_context[self.k_cache_prefix]
         kv_cache = k_cache_layer.kv_cache
 
@@ -1254,10 +1342,11 @@ class DeepseekCompressor(nn.Module):
             extra_kwargs = {
                 "num_decode_tokens": state_metadata.num_decode_tokens,
                 "compress_scratch": self._compress_scratch,
+                "fp8_scale": fp8_scale,
             }
         else:
             # Indexer path (head_dim == 128), sm_8x / sm_12x, or non-CUDA GPUs.
-            extra_kwargs = {}
+            extra_kwargs = {"fp8_scale": fp8_scale}
 
         self._compress_norm_rope_store_fn(
             state_cache=state_cache,

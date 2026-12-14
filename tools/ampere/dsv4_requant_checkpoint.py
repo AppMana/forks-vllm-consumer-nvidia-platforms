@@ -3,7 +3,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Convert DeepSeek V4 FP4/FP8 checkpoint shards to Ampere-friendly formats.
 
-The conservative Ampere baseline is ``dsv4_int``:
+The conservative Ampere baseline is `dsv4_int`:
 
 * routed expert MXFP4 weights -> symmetric INT4 W4A16, group size 32
 * FP8 linears -> symmetric INT8 W8A16, 128x128 blocks by default, or
@@ -11,7 +11,7 @@ The conservative Ampere baseline is ``dsv4_int``:
 * vision BF16 linears -> group-32 W8A8 IMMA when a vision tower is present
 * other BF16/F32/etc. tensors -> passthrough
 
-The hybrid comparison path is ``dsv4_mxfp4_int8``:
+The hybrid comparison path is `dsv4_mxfp4_int8`:
 
 * routed expert MXFP4 weights/scales -> preserved byte-for-byte for Marlin
 * FP8 linears -> INT8 as above
@@ -97,11 +97,11 @@ _MTP_STAGE_RE = re.compile(r"^mtp\.(\d+)\.")
 def _mtp_stage_ids(checkpoint: Path) -> list[int]:
     """MTP/DSpark stage indices actually present in a checkpoint's tensors.
 
-    ``config.json``'s ``num_nextn_predict_layers`` is NOT a reliable stage
+    `config.json`'s `num_nextn_predict_layers` is NOT a reliable stage
     count for DSpark checkpoints: deepseek-ai/DeepSeek-V4-Flash-0731 ships the
-    full 3-stage DSpark subtree (``mtp.0``/``mtp.1``/``mtp.2``, matching its
-    3-entry ``dspark_target_layer_ids``) while still declaring
-    ``num_nextn_predict_layers: 1`` like vanilla Flash. Counting real tensor
+    full 3-stage DSpark subtree (`mtp.0`/`mtp.1`/`mtp.2`, matching its
+    3-entry `dspark_target_layer_ids`) while still declaring
+    `num_nextn_predict_layers: 1` like vanilla Flash. Counting real tensor
     prefixes is the only thing that distinguishes a vanilla single-stage MTP
     from a DSpark graft, so every stage-count decision in this tool reads
     from here.
@@ -122,7 +122,7 @@ def _mtp_stage_ids(checkpoint: Path) -> list[int]:
 def _is_wo_a_scale(name: str) -> bool:
     """True for the fp8 block scale companion of a wo_a weight.
 
-    wo_a is emitted as a scale-free BF16 tensor, so its source ``.scale`` entry
+    wo_a is emitted as a scale-free BF16 tensor, so its source `.scale` entry
     must be dropped from the rewritten index too (the shard no longer holds it).
     """
     return _WO_A_WEIGHT_SUBSTR in name and name.endswith(".scale")
@@ -259,11 +259,11 @@ def _ensure_mtp_shared_tensors(dst: Path) -> None:
     """Materialize MTP shared embedding/head tensors into quantized snapshots.
 
     DeepSeek V4 checkpoints commonly store MTP as only the NextN-specific layer
-    weights plus one target-level ``embed.weight`` and ``head.weight``. vLLM's
+    weights plus one target-level `embed.weight` and `head.weight`. vLLM's
     MTP loader can share those modules at runtime for PP=1, but PP deployments
     load the draft model separately and need the checkpoint to contain the MTP
-    names that the loader maps into ``model.embed_tokens`` and
-    ``shared_head.head``.
+    names that the loader maps into `model.embed_tokens` and
+    `shared_head.head`.
     """
     stage_ids = _mtp_stage_ids(dst)
     if not stage_ids:
@@ -445,8 +445,8 @@ def _remap_per_layer_config(
 ) -> None:
     """Rewrite config fields indexed by backbone layer for a layer subset.
 
-    ``compress_ratios`` holds one entry per backbone layer followed by one
-    per MTP stage. ``dspark_target_layer_ids`` are the last backbone layers
+    `compress_ratios` holds one entry per backbone layer followed by one
+    per MTP stage. `dspark_target_layer_ids` are the last backbone layers
     of the target model, so a subset that drops them retargets the last
     kept layers.
     """
@@ -504,10 +504,14 @@ def _write_config(
         # weights).
         cfg["vllm"] = {
             "kernels": [
-                "vllm.models.deepseek_v4.nvidia_sm12x.kernels"
-                ".sparkinfer_sparse_mla_decode",
-                "vllm.models.deepseek_v4.nvidia_sm12x.kernels"
-                ".sparkinfer_sparse_mla_extend",
+                (
+                    "vllm.models.deepseek_v4.nvidia_sm12x.kernels"
+                    ".sparkinfer_sparse_mla_decode"
+                ),
+                (
+                    "vllm.models.deepseek_v4.nvidia_sm12x.kernels"
+                    ".sparkinfer_sparse_mla_extend"
+                ),
             ],
             "cache_type": "fp8_ds_mla",
         }
@@ -618,8 +622,8 @@ def _write_config(
                 ".fused_indexer_q_rope_quant_int8"
             ),
             (
-                "vllm.model_executor.layers.quantization.utils.marlin_utils"
-                ".marlin_act_int8_process_scales"
+                "vllm.model_executor.layers.quantization.utils.humming.moe"
+                ".convert_to_humming_moe_kernel_format"
             ),
             "vllm.model_executor.layers.sparse_attn_indexer.streaming_prefill_topk",
         ],

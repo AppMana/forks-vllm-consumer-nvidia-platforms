@@ -8,12 +8,17 @@ import torch
 
 from vllm.models.deepseek_v4.compressor import (
     CompressorMetadataBuilder,
+    CompressorRingSpec,
     CompressorStateCache,
     _c128_ring_capacity,
     build_c128_ring_metadata,
 )
 from vllm.v1.attention.backend import CommonAttentionMetadata
-from vllm.v1.kv_cache_interface import CircularBufferSpec, SlidingWindowMLASpec
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    SlidingWindowManager,
+)
+from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 pytestmark = pytest.mark.skip_global_cleanup
 
@@ -63,17 +68,23 @@ def _platform(monkeypatch, platform: str) -> None:
 @pytest.mark.parametrize("platform", ["cutedsl", "triton", "cpu"])
 def test_c128_spec_is_circular_only_on_cuda(monkeypatch, platform: str) -> None:
     _platform(monkeypatch, platform)
-    c128_spec = _state_cache(128).get_kv_cache_spec(_config(5))
+    monkeypatch.setattr(
+        "vllm.models.deepseek_v4.compressor.dsv4_swa_replay_enabled", lambda _cfg: False
+    )
+    c128_cfg = _state_cache(128).get_kv_cache_config(_config(5))
+    c128_spec = c128_cfg.spec
     if platform == "cpu":
-        assert isinstance(c128_spec, SlidingWindowMLASpec)
+        assert c128_cfg.manager_cls is SlidingWindowManager
+        assert isinstance(c128_spec, MLAAttentionSpec)
         assert c128_spec.block_size == 8
-        assert c128_spec.sliding_window == 128
+        assert c128_cfg.manager_config.params.sliding_window == 128
     else:
-        assert isinstance(c128_spec, CircularBufferSpec)
-        assert c128_spec.prefix_cacheable is False
-        assert c128_spec.uses_slot_mapping is False
+        assert c128_cfg.manager_cls is CircularBufferManager
+        assert isinstance(c128_spec, CompressorRingSpec)
+        assert CircularBufferManager.prefix_cacheable(c128_cfg.manager_config) is False
+        assert CircularBufferManager.uses_slot_mapping is False
         assert c128_spec.ring_capacity == 256
-        assert c128_spec.prefix_replay_tokens == 0
+        assert CircularBufferManager.prefix_replay_tokens(c128_cfg.manager_config) == 0
         if platform == "cutedsl":
             # Upstream layout: one block holding the whole ring.
             assert (c128_spec.block_size, c128_spec.num_ring_blocks) == (256, 1)
@@ -85,39 +96,48 @@ def test_c128_spec_is_circular_only_on_cuda(monkeypatch, platform: str) -> None:
 @pytest.mark.parametrize("platform", ["cutedsl", "triton", "cpu"])
 def test_c4_spec_is_circular_on_the_triton_kernels(monkeypatch, platform: str) -> None:
     _platform(monkeypatch, platform)
-    c4_spec = _state_cache(4).get_kv_cache_spec(_config(5))
-    indexer_c4_spec = _state_cache(4, head_dim=128).get_kv_cache_spec(_config(5))
+    monkeypatch.setattr(
+        "vllm.models.deepseek_v4.compressor.dsv4_swa_replay_enabled", lambda _cfg: False
+    )
+    c4_cfg = _state_cache(4).get_kv_cache_config(_config(5))
+    indexer_c4_cfg = _state_cache(4, head_dim=128).get_kv_cache_config(_config(5))
     if platform == "cpu":
-        for spec in (c4_spec, indexer_c4_spec):
-            assert isinstance(spec, SlidingWindowMLASpec)
-            assert spec.block_size == 4
-            assert spec.sliding_window == 8
+        for cfg in (c4_cfg, indexer_c4_cfg):
+            assert cfg.manager_cls is SlidingWindowManager
+            assert isinstance(cfg.spec, MLAAttentionSpec)
+            assert cfg.spec.block_size == 4
+            assert cfg.manager_config.params.sliding_window == 8
         return
     # The indexer compressor always runs the Triton kernels; the head-512 C4
     # compressor only off the CuTe DSL platforms.
-    rings = [indexer_c4_spec]
+    rings = [indexer_c4_cfg]
     if platform == "cutedsl":
-        assert isinstance(c4_spec, SlidingWindowMLASpec)
+        assert c4_cfg.manager_cls is SlidingWindowManager
+        assert isinstance(c4_cfg.spec, MLAAttentionSpec)
     else:
-        rings.append(c4_spec)
-    for spec in rings:
-        assert isinstance(spec, CircularBufferSpec)
-        assert (spec.block_size, spec.num_ring_blocks) == (4, 4)
+        rings.append(c4_cfg)
+    for cfg in rings:
+        assert cfg.manager_cls is CircularBufferManager
+        assert isinstance(cfg.spec, CompressorRingSpec)
+        assert (cfg.spec.block_size, cfg.spec.num_ring_blocks) == (4, 4)
         # The first group after a prefix hit also compresses the one before.
-        assert spec.prefix_replay_tokens == 4
+        assert CircularBufferManager.prefix_replay_tokens(cfg.manager_config) == 4
 
 
 def test_c4_ring_needs_v2_replay_with_prefix_caching(monkeypatch) -> None:
     _platform(monkeypatch, "triton")
+    monkeypatch.setattr(
+        "vllm.models.deepseek_v4.compressor.dsv4_swa_replay_enabled", lambda _cfg: False
+    )
     for enable_prefix_caching, use_v2, circular in (
         (False, False, True),
         (True, True, True),
         (True, False, False),
     ):
-        spec = _state_cache(4).get_kv_cache_spec(
+        cfg = _state_cache(4).get_kv_cache_config(
             _config(5, enable_prefix_caching, use_v2)
         )
-        assert isinstance(spec, CircularBufferSpec) is circular
+        assert isinstance(cfg.spec, CompressorRingSpec) is circular
 
 
 def test_c128_capacity_covers_one_speculative_step() -> None:
@@ -254,7 +274,10 @@ def test_only_circular_c128_allocates_ring_metadata_buffers(monkeypatch) -> None
         common._token_to_req_indices_cache = torch.zeros(127, dtype=torch.int32)
         return builder, builder.build(0, common)
 
-    circular = _state_cache(128).get_kv_cache_spec(_config())
+    monkeypatch.setattr(
+        "vllm.models.deepseek_v4.compressor.dsv4_swa_replay_enabled", lambda _cfg: False
+    )
+    circular = _state_cache(128).get_kv_cache_config(_config()).spec
     circular_builder, circular_metadata = build(circular)
     assert circular_builder.slot_mapping_buffer is not None
     assert circular_builder.tail_slot_mapping_buffer is not None
@@ -264,14 +287,14 @@ def test_only_circular_c128_allocates_ring_metadata_buffers(monkeypatch) -> None
     assert circular_builder.tail_slot_mapping_buffer.data_ptr() % 16 == 0
     assert circular_metadata.c128_boundary is False
 
-    c4 = _state_cache(4).get_kv_cache_spec(_config())
+    c4 = _state_cache(4).get_kv_cache_config(_config()).spec
     c4_builder, c4_metadata = build(c4)
     assert c4_builder.slot_mapping_buffer is None
     assert c4_builder.tail_slot_mapping_buffer is None
     assert c4_metadata.c128_boundary is None
 
     monkeypatch.setattr(compressor.current_platform, "is_cuda", lambda: False)
-    paged_c128 = _state_cache(128).get_kv_cache_spec(_config())
+    paged_c128 = _state_cache(128).get_kv_cache_config(_config()).spec
     paged_c128_builder, paged_c128_metadata = build(paged_c128)
     assert paged_c128_builder.slot_mapping_buffer is None
     assert paged_c128_builder.tail_slot_mapping_buffer is None
@@ -342,9 +365,9 @@ def test_c128_null_block_keeps_all_slots_invalid() -> None:
 
 @pytest.mark.parametrize("on_cuda", [False, True])
 def test_multi_block_ring_mapping(on_cuda: bool) -> None:
-    """A ring of capacity 16 in blocks of 4: row ``pos % 16`` lives in block
-    table entry ``row // 4`` at offset ``row % 4``; the tail keeps the last
-    ``capacity`` rows of each request."""
+    """A ring of capacity 16 in blocks of 4: row `pos % 16` lives in block
+    table entry `row // 4` at offset `row % 4`; the tail keeps the last
+    `capacity` rows of each request."""
     if on_cuda and not torch.cuda.is_available():
         pytest.skip("CUDA required")
     device = "cuda" if on_cuda else "cpu"
@@ -405,7 +428,7 @@ def test_triton_ring_builder_stages_each_chunk_with_its_history(monkeypatch) -> 
     before it in consecutive stage blocks, addressed through a block table as
     wide as the paged state's."""
     _platform(monkeypatch, "triton")
-    spec = _state_cache(128).get_kv_cache_spec(_config(5))
+    spec = _state_cache(128).get_kv_cache_config(_config(5)).spec
     layer = SimpleNamespace(sliding_window=128)
     config = SimpleNamespace(
         scheduler_config=SimpleNamespace(

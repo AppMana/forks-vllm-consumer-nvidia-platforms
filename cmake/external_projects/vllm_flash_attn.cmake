@@ -39,7 +39,7 @@ else()
   FetchContent_Declare(
           vllm-flash-attn
           GIT_REPOSITORY https://github.com/vllm-project/flash-attention.git
-          GIT_TAG b273a02621d3c94bc747df67204f591b67f38fae
+          GIT_TAG cb32b88131573a3d10784b851e583f3d8d47d406
           GIT_PROGRESS TRUE
           # Idempotent: a cached checkout (the .deps build mount) is already
           # patched after any earlier configure, and a second apply fails.

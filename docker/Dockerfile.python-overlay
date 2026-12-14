@@ -46,7 +46,7 @@ assert "is_checkpoint_optional" in quant
 assert "_indexed_dspark_weight_manifest" in draft
 assert "missing_checkpoint_names" in draft
 assert "RAY_NSYS_PROFILE_CONFIG" in (root / "v1/executor/ray_utils.py").read_text()
-assert "token_sizes = sorted({16, max_tokens})" in (
+assert "mixed_token_sizes = {16, max_tokens}" in (
     root / "v1/worker/gpu/warmup.py"
 ).read_text()
 assert "steady_verify.total_num_scheduled_tokens = 1 + num_spec" in (

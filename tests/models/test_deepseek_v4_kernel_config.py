@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Unified checkpoint-config-driven kernel configuration for AppMana DSV4.
 
-Covers the ``"vllm"`` config.json block: symbol-list resolution to roles,
+Covers the `"vllm"` config.json block: symbol-list resolution to roles,
 fail-closed validation, checkpoint-family-aware blockless defaults, indexer
 int8 independence from the dense runtime, cache_type defaulting, and Ray
 unpickle gate propagation.
@@ -1066,3 +1066,20 @@ def test_split_indexer_prefill_chunks_respects_slab_rows():
         slab_rows=0,
     )
     assert len(split) == 30
+
+
+def test_legacy_marlin_act_int8_symbol_canonicalizes_to_humming():
+    resolved = resolve_kernel_config(
+        {
+            "kernels": [
+                (
+                    "vllm.model_executor.layers.quantization.utils.marlin_utils."
+                    "marlin_act_int8_process_scales"
+                )
+            ]
+        }
+    )
+    assert (
+        resolved.roles[ROLE_DENSE_EXPERTS_INT8_ACTIVATION]
+        == DENSE_EXPERTS_INT8_ACTIVATION
+    )

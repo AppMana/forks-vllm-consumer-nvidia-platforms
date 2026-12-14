@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Unified checkpoint-config-driven kernel configuration for AppMana DSV4.
 
-A single ``"vllm"`` block at the top level of the checkpoint's
-``config.json`` selects every fork-specific kernel path::
+A single `"vllm"` block at the top level of the checkpoint's
+`config.json` selects every fork-specific kernel path::
 
     "vllm": {
       "kernels": ["flash_mla.sparse_mla_decode_fp8",
@@ -18,28 +18,28 @@ A single ``"vllm"`` block at the top level of the checkpoint's
 Principles:
 
 1. Every value EXACTLY matches the most salient symbol that gets activated:
-   importable FQNs for kernels, the kv-cache dtype string for ``cache_type``.
-2. Membership in ``kernels`` activates that path; the role is inferred from
-   ``KERNEL_REGISTRY``.
+   importable FQNs for kernels, the kv-cache dtype string for `cache_type`.
+2. Membership in `kernels` activates that path; the role is inferred from
+   `KERNEL_REGISTRY`.
 3. Fail closed: an unknown symbol is a hard startup error; two symbols
    claiming the same role is a hard error. A *selector* role (decode fp8,
    decode int8, prefill, mHC: roles that always need one implementation) with
-   no symbol uses its documented default. When a block with a ``kernels`` list
+   no symbol uses its documented default. When a block with a `kernels` list
    is present it is authoritative for the *toggle* roles (indexer cache int8,
    indexer query int8, dense experts int8 activation, indexer streaming top-k
    prefill): unlisted means OFF. Without a block -- which is what official
    upstream checkpoints ship -- roles are resolved from the checkpoint's own
-   dtypes and the device by ``blockless_role_defaults``:
+   dtypes and the device by `blockless_role_defaults`:
    an int checkpoint gets the integer cache and integer kernels (with its
    indexer/dense integer paths on, because for those weights that is the
    intent rather than an opt-in), and an fp checkpoint gets the fp8 cache
    with sparkinfer on sm_12x or the Triton upcasting kernels wherever the
    device has no accelerated fp8.
 4. Overriding everything is trivial: vLLM applies dict-valued
-   ``--hf-overrides`` entries by *replacing* the whole attribute
-   (``ModelConfig._apply_dict_overrides`` does ``setattr`` for plain-dict
+   `--hf-overrides` entries by *replacing* the whole attribute
+   (`ModelConfig._apply_dict_overrides` does `setattr` for plain-dict
    attributes; it does NOT deep-merge), so one
-   ``--hf-overrides '{"vllm": {...}}'`` blob replaces the entire block.
+   `--hf-overrides '{"vllm": {...}}'` blob replaces the entire block.
 """
 
 from __future__ import annotations
@@ -108,8 +108,8 @@ INDEXER_QUERY_INT8_QUANT = (
     "vllm.models.deepseek_v4.common.ops.fused_indexer_q.fused_indexer_q_rope_quant_int8"
 )
 DENSE_EXPERTS_INT8_ACTIVATION = (
-    "vllm.model_executor.layers.quantization.utils.marlin_utils."
-    "marlin_act_int8_process_scales"
+    "vllm.model_executor.layers.quantization.utils.humming.moe."
+    "convert_to_humming_moe_kernel_format"
 )
 INDEXER_STREAMING_TOPK_PREFILL = (
     "vllm.model_executor.layers.sparse_attn_indexer.streaming_prefill_topk"
@@ -245,9 +245,18 @@ _LEGACY_SYMBOL_PREFIXES = {
     "vllm.models.deepseek_v4.nvidia_sm86.": "vllm.models.deepseek_v4.nvidia_imma.",
 }
 
+_LEGACY_SYMBOLS = {
+    (
+        "vllm.model_executor.layers.quantization.utils.marlin_utils."
+        "marlin_act_int8_process_scales"
+    ): DENSE_EXPERTS_INT8_ACTIVATION,
+}
+
 
 def _canonical_symbol(symbol: str) -> str:
     """Map a legacy kernel FQN onto its current spelling."""
+    if symbol in _LEGACY_SYMBOLS:
+        return _LEGACY_SYMBOLS[symbol]
     for old, new in _LEGACY_SYMBOL_PREFIXES.items():
         if symbol.startswith(old):
             return new + symbol[len(old) :]
@@ -255,7 +264,7 @@ def _canonical_symbol(symbol: str) -> str:
 
 
 def resolve_kernel_config(block: Any) -> ResolvedKernelConfig:
-    """Resolve and validate the ``vllm`` block (fail closed)."""
+    """Resolve and validate the `vllm` block (fail closed)."""
     explicit = False
     kernels: list[str] = []
     cache_type: str | None = None
@@ -349,7 +358,7 @@ def resolve_kernel_config(block: Any) -> ResolvedKernelConfig:
 
 
 def _checkpoint_kernel_family(hf_config: Any) -> str:
-    """``"int"`` or ``"fp"`` -- which kernel and cache family a checkpoint needs.
+    """`"int"` or `"fp"` -- which kernel and cache family a checkpoint needs.
 
     Read from what the checkpoint declares about its own weights, not from the
     device: an int4/int8 checkpoint needs the integer cache and the IMMA
@@ -385,7 +394,7 @@ def _flash_mla_has(*symbols: str) -> bool:
 
 
 def blockless_role_defaults(hf_config: Any) -> tuple[dict[str, str], str]:
-    """Kernel roles and cache type for a checkpoint carrying no ``vllm`` block.
+    """Kernel roles and cache type for a checkpoint carrying no `vllm` block.
 
     Official DeepSeek checkpoints ship no block, so the defaults cannot be a
     single flat table -- they have to follow the checkpoint's own dtypes and
@@ -393,7 +402,7 @@ def blockless_role_defaults(hf_config: Any) -> tuple[dict[str, str], str]:
 
     * **int checkpoints** take the integer cache and the integer kernels,
       preferring the fused native ones where the arch has IMMA plus
-      ``cp.async`` (sm_80 and up, which includes sm_121) and the wheel
+      `cp.async` (sm_80 and up, which includes sm_121) and the wheel
       actually carries them, and the portable Triton ones otherwise. Their
       indexer and dense-activation integer paths are on: for these weights
       that is the checkpoint's intent, not an opt-in.
@@ -404,7 +413,7 @@ def blockless_role_defaults(hf_config: Any) -> tuple[dict[str, str], str]:
 
     The FlashInfer path is chosen by the attention *class* rather than named
     here (its kernels are not registry symbols), so an mxfp4/mxfp8 checkpoint
-    on a FlashInfer-capable device reaches it through ``_select_dsv4_attn_cls``
+    on a FlashInfer-capable device reaches it through `_select_dsv4_attn_cls`
     with the fp8 cache this returns.
     """
     from vllm.platforms import current_platform
@@ -478,10 +487,10 @@ def blockless_role_defaults(hf_config: Any) -> tuple[dict[str, str], str]:
 def resolve_kernel_config_from_hf_config(
     hf_config: Any,
 ) -> ResolvedKernelConfig:
-    """Resolve from an HF config object's ``vllm`` block.
+    """Resolve from an HF config object's `vllm` block.
 
     With no block, the defaults follow the checkpoint's dtypes and the device
-    rather than a flat table -- see ``blockless_role_defaults``.
+    rather than a flat table -- see `blockless_role_defaults`.
     """
     block = getattr(hf_config, VLLM_CONFIG_KEY, None)
     resolved = resolve_kernel_config(block)
@@ -505,12 +514,12 @@ def resolve_kernel_config_from_hf_config(
 def resolve_int_quant_kernel_config(
     block: Any, *, has_int_weight_family: bool
 ) -> ResolvedKernelConfig:
-    """Resolve the state available while constructing ``Dsv4IntConfig``.
+    """Resolve the state available while constructing `Dsv4IntConfig`.
 
     Quantization config construction receives the nested quantization dict,
     not the complete HF config or device capability. For a blockless INT
     checkpoint the architecture-specific selector roles are resolved later by
-    ``resolve_kernel_config_from_hf_config``; the weight-format-implied INT8
+    `resolve_kernel_config_from_hf_config`; the weight-format-implied INT8
     toggle roles are already unambiguous and must not depend on call order.
     """
     resolved = resolve_kernel_config(block)
@@ -589,7 +598,7 @@ def indexer_streaming_topk_prefill_enabled() -> bool:
     """True when the prefill indexer runs the slab-tiled streaming top-k
     instead of materializing the full [M, N] logits.
 
-    On iff ``streaming_prefill_topk`` is active in the resolved config. It is
+    On iff `streaming_prefill_topk` is active in the resolved config. It is
     not implied by a blockless checkpoint; no active config means OFF.
     """
     config = _ACTIVE_CONFIG
@@ -597,8 +606,8 @@ def indexer_streaming_topk_prefill_enabled() -> bool:
 
 
 def indexer_prefill_topk_slab_rows_override() -> int | None:
-    """Streaming prefill top-k slab width from ``vllm.
-    indexer_prefill_topk_slab_rows``; None = use the indexer module's
+    """Streaming prefill top-k slab width from `vllm.
+    indexer_prefill_topk_slab_rows`; None = use the indexer module's
     documented default."""
     config = _ACTIVE_CONFIG
     if config is None:
@@ -614,11 +623,11 @@ _DENSE_QUANT_METHODS = ("dsv4_int", "dsv4_mxfp4_int8")
 
 
 def apply_checkpoint_config(model_config: Any, cache_config: Any) -> None:
-    """Validate the checkpoint's ``vllm`` block at engine startup and apply
-    ``cache_type`` as the DEFAULT kv-cache dtype.
+    """Validate the checkpoint's `vllm` block at engine startup and apply
+    `cache_type` as the DEFAULT kv-cache dtype.
 
-    An explicit ``--kv-cache-dtype`` always wins: the default is only applied
-    when the CLI left ``cache_dtype`` at ``"auto"``.
+    An explicit `--kv-cache-dtype` always wins: the default is only applied
+    when the CLI left `cache_dtype` at `"auto"`.
     """
     hf_config = getattr(model_config, "hf_config", None)
     if hf_config is None:

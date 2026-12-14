@@ -18,7 +18,6 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
 from vllm.forward_context import get_forward_context, is_forward_context_available
-from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
@@ -69,7 +68,6 @@ from vllm.model_executor.models.utils import (
     is_pp_missing_parameter,
     make_layers,
     maybe_prefix,
-    spec_decode_needs_target_embed,
 )
 from vllm.models.common.ops.sequence_parallel import (
     sp_all_gather,
@@ -92,8 +90,6 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from ..common.mm_preprocess import IMAGE_SENTINEL_BASE_ID
-
-logger = init_logger(__name__)
 
 
 def _is_out_of_range_decoder_weight(name: str, num_hidden_layers: int) -> bool:
@@ -130,6 +126,14 @@ def prepare_mega_gate_routing_metadata(
         torch.where(image_token_mask, 0, input_ids),
         image_token_mask,
         ~image_token_mask,
+    )
+
+
+def _use_mega_gate(vllm_config: VllmConfig) -> bool:
+    """Whether MegaMoE layers route with `bf16_mega_gate`, which is SM100-only."""
+    return (
+        vllm_config.kernel_config.moe_backend in NATIVE_MEGA_MOE_BACKENDS
+        and current_platform.is_device_capability_family(100)
     )
 
 
@@ -235,6 +239,7 @@ class DeepseekV4MoE(nn.Module):
         self.reduce_results = reduce_results
         moe_backend = vllm_config.kernel_config.moe_backend
         self.use_native_mega_moe = moe_backend in NATIVE_MEGA_MOE_BACKENDS
+        self.use_mega_gate = _use_mega_gate(vllm_config)
         if (
             self.use_native_mega_moe
             and not vllm_config.parallel_config.enable_expert_parallel
@@ -475,7 +480,7 @@ class DeepseekV4MoE(nn.Module):
         org_shape = hidden_states.shape
         # Small local padded batches favor GateLinear; 128-expert gates cross earlier.
         gate_threshold = 1 if self.gate.weight.shape[0] == 128 else 16
-        if hidden_states.shape[0] <= gate_threshold:
+        if not self.use_mega_gate or hidden_states.shape[0] <= gate_threshold:
             router_logits, _ = self.gate(hidden_states)
             topk_weights, topk_ids = fused_topk_bias(
                 hidden_states=hidden_states,
@@ -581,7 +586,9 @@ def _select_dsv4_attn_cls(vllm_config: VllmConfig) -> type[DeepseekV4Attention]:
         # sm_12x this leaves the arch-tuned class behind. Say so: the generic
         # FlashMLA kernels are sized for sm_80/sm_90 shared memory.
         if device_capability is not None and device_capability.major in (8, 12):
-            logger.warning(
+            from vllm.logger import init_logger
+
+            init_logger(__name__).warning(
                 "--attention-backend %s overrides the sm_%d%d DeepSeek-V4 "
                 "attention class; the generic FlashMLA kernels are not tuned "
                 "for this device.",
@@ -636,15 +643,16 @@ def _select_dsv4_attn_cls(vllm_config: VllmConfig) -> type[DeepseekV4Attention]:
 
 def _use_sequence_parallel(vllm_config: VllmConfig) -> bool:
     parallel_config = vllm_config.parallel_config
-    moe_backend = vllm_config.kernel_config.moe_backend
-    moe_needs_token_sharded_input = (
-        moe_backend in MEGA_MOE_BACKENDS or parallel_config.data_parallel_size > 1
+    use_mega_moe = vllm_config.kernel_config.moe_backend in MEGA_MOE_BACKENDS
+    # SP from DP alone is not validated with PP.
+    dp_sp = (
+        parallel_config.data_parallel_size > 1
+        and parallel_config.pipeline_parallel_size == 1
     )
     return (
-        parallel_config.pipeline_parallel_size == 1
-        and parallel_config.enable_expert_parallel
+        parallel_config.enable_expert_parallel
         and parallel_config.tensor_parallel_size > 1
-        and moe_needs_token_sharded_input
+        and (use_mega_moe or dp_sp)
     )
 
 
@@ -944,6 +952,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         self.use_native_mega_moe = (
             vllm_config.kernel_config.moe_backend in NATIVE_MEGA_MOE_BACKENDS
         )
+        self.use_mega_gate = _use_mega_gate(vllm_config)
         self.use_sequence_parallel = _use_sequence_parallel(vllm_config)
         if (
             self.use_native_mega_moe
@@ -973,7 +982,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             dtype=torch.int32,
         )
 
-        if get_pp_group().is_first_rank or spec_decode_needs_target_embed(vllm_config):
+        if get_pp_group().is_first_rank:
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
@@ -1058,16 +1067,19 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # re-derives the compression state from scratch and corrupts the
         # residual stream (NaN after enough boundaries).
         h = self.config.hidden_size
+        rows = batch_size
+        if self.use_sequence_parallel:
+            rows = cdiv(batch_size, get_tensor_model_parallel_world_size())
         tensors = {
-            "hidden_states": torch.zeros((batch_size, h), dtype=dtype, device=device),
+            "hidden_states": torch.zeros((rows, h), dtype=dtype, device=device),
             "residual": torch.zeros(
-                (batch_size, self.hc_mult, h), dtype=dtype, device=device
+                (rows, self.hc_mult, h), dtype=dtype, device=device
             ),
             "post_mix": torch.zeros(
-                (batch_size, self.hc_mult, 1), dtype=torch.float32, device=device
+                (rows, self.hc_mult, 1), dtype=torch.float32, device=device
             ),
             "res_mix": torch.zeros(
-                (batch_size, self.hc_mult, self.hc_mult),
+                (rows, self.hc_mult, self.hc_mult),
                 dtype=torch.float32,
                 device=device,
             ),
@@ -1108,13 +1120,14 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
                 forward_context = get_forward_context()
                 forward_context.is_padding = sp_padding_mask(
-                    forward_context.is_padding, hidden_states
+                    forward_context.is_padding, positions
                 )
-            hidden_states = sp_shard(hidden_states)
+            if get_pp_group().is_first_rank:
+                hidden_states = sp_shard(hidden_states)
             input_ids = sp_shard(input_ids)
 
         mega_gate_metadata = None
-        if self.use_native_mega_moe:
+        if self.use_mega_gate:
             mega_gate_metadata = prepare_mega_gate_routing_metadata(
                 input_ids,
                 has_hash_routing=self.has_local_hash_moe,
@@ -1422,7 +1435,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
 def _get_deepseek_v4_scale_fmt(config) -> str:
     """Scale format declared by the checkpoint's quantization_config.
 
-    Defaults to ``ue8m0`` (the MXFP4 release format). The regenerated
+    Defaults to `ue8m0` (the MXFP4 release format). The regenerated
     Ampere int4mse/int8 checkpoints set this explicitly so the loader knows
     how to interpret expert/linear scales.
     """
@@ -1523,8 +1536,9 @@ class DeepseekV4ForCausalLM(
     SupportsLoRA,
     DeepseekV4MixtureOfExperts,
 ):
-    finalizes_weights_during_load = True
     model_cls = DeepseekV4Model
+    # MegaMoE routing reads token ids on every PP stage.
+    requires_raw_input_tokens = True
 
     # Default mapper assumes the original FP4-expert checkpoint layout.
     # Overridden per-instance in __init__ when expert_dtype != "fp4".
@@ -1618,9 +1632,7 @@ class DeepseekV4ForCausalLM(
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
-        loaded_params = loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
-        self.process_weights_after_loading()
-        return loaded_params
+        return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 
     def process_weights_after_loading(self) -> None:
         self.model.finalize_mhc_broadcast_weights()

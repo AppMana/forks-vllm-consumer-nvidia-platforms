@@ -11,6 +11,9 @@ from vllm.model_executor.layers.fused_moe import (
     RoutedExperts,
     UnquantizedFusedMoEMethod,
 )
+from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+    resolve_default_moe_activation_key,
+)
 from vllm.model_executor.layers.quantization import QuantizationMethods
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
@@ -35,9 +38,9 @@ def align_mtp_quant_config(
 ) -> None:
     """Re-key the quant config's MTP entries onto the draft module prefixes.
 
-    ``_make_deepseek_v4_weights_mapper`` renames the checkpoint's ``mtp.{i}.``
-    layers to ``model.mtp.{i}.``, but the draft modules are built under
-    ``model.layers.{num_hidden_layers + i}.``. Without this remap no per-layer
+    `_make_deepseek_v4_weights_mapper` renames the checkpoint's `mtp.{i}.`
+    layers to `model.mtp.{i}.`, but the draft modules are built under
+    `model.layers.{num_hidden_layers + i}.`. Without this remap no per-layer
     entry matches, so every MTP linear falls back to the global scheme. On a
     mixed checkpoint (FP8 attention and shared experts, NVFP4 routed experts)
     that builds NVFP4 parameters for FP8 weights and the load then fails a
@@ -62,19 +65,19 @@ class DeepseekV4FP8Config(Fp8Config):
 
     DeepSeek V4 checkpoints always use FP8 block quantization for
     linear/attention layers. The MoE expert weights vary by checkpoint:
-    - ``expert_dtype="fp4"`` (e.g. DeepSeek-V4-Flash): MXFP4 experts
+    - `expert_dtype="fp4"` (e.g. DeepSeek-V4-Flash): MXFP4 experts
       with ue8m0 (e8m0fnu) FP8 linear scales.
-    - ``expert_dtype="fp8"`` (e.g. DeepSeek-V4-Flash-Base): FP8 block
+    - `expert_dtype="fp8"` (e.g. DeepSeek-V4-Flash-Base): FP8 block
       experts with float32 FP8 linear scales.
 
     The dispatch and the linear scale dtype are both keyed off
-    ``expert_dtype`` from the model's hf_config; missing values default
-    to ``"fp4"`` so existing FP4 checkpoints stay unchanged.
+    `expert_dtype` from the model's hf_config; missing values default
+    to `"fp4"` so existing FP4 checkpoints stay unchanged.
 
-    NOTE: ``expert_dtype`` is resolved lazily because this config is
-    constructed during VllmConfig setup, before ``set_current_vllm_config``
-    is active. Reading hf_config eagerly in ``__init__`` would always see
-    the default ``"fp4"`` and silently misroute Flash-Base checkpoints.
+    NOTE: `expert_dtype` is resolved lazily because this config is
+    constructed during VllmConfig setup, before `set_current_vllm_config`
+    is active. Reading hf_config eagerly in `__init__` would always see
+    the default `"fp4"` and silently misroute Flash-Base checkpoints.
     """
 
     def __init__(self, *args, **kwargs):
@@ -139,8 +142,8 @@ class DeepseekV4FP8Config(Fp8Config):
         """Runtime module prefix -> the key the checkpoint uses for it.
 
         Runtime prefixes are rooted at the model wrapper
-        (``model.layers.7.ffn.experts``); the exporter writes them rooted at
-        the transformer (``layers.7.ffn.experts``).
+        (`model.layers.7.ffn.experts`); the exporter writes them rooted at
+        the transformer (`layers.7.ffn.experts`).
         """
         idx = prefix.find("layers.")
         if idx == -1:
@@ -150,22 +153,22 @@ class DeepseekV4FP8Config(Fp8Config):
     def moe_quant_algo_for(self, prefix: str) -> str:
         """The MoE quantization algorithm for one specific expert module.
 
-        The top-level ``moe_quant_algo`` describes only the modules the
+        The top-level `moe_quant_algo` describes only the modules the
         exporter's NVFP4 pass actually rewrote. Exports that carry a
-        ``quantized_layers`` table list those modules explicitly, and pair it
-        with an ``ignore`` list -- e.g. ``appmana/deepseek-v4-nvfp4-fp8``
-        lists ``layers.0..42.ffn.experts`` and ignores ``mtp.*``. The MTP /
+        `quantized_layers` table list those modules explicitly, and pair it
+        with an `ignore` list -- e.g. `appmana/deepseek-v4-nvfp4-fp8`
+        lists `layers.0..42.ffn.experts` and ignores `mtp.*`. The MTP /
         DSpark blocks keep the base checkpoint's MXFP4 experts (e8m0 scales,
         group 32) while the backbone is NVFP4 (e4m3 scales, group 16, plus
-        ``weight_scale_2``/``input_scale`` global scales).
+        `weight_scale_2`/`input_scale` global scales).
 
-        The DSpark draft model builds full ``DeepseekV4DecoderLayer``s under
+        The DSpark draft model builds full `DeepseekV4DecoderLayer`s under
         the *target's* vllm_config, so without this per-module lookup its
         experts are given NVFP4 parameters that no checkpoint tensor fills:
-        the global scales keep their ``torch.empty`` contents and the block
+        the global scales keep their `torch.empty` contents and the block
         scales are half-filled with e8m0 bytes reinterpreted as e4m3.
 
-        Checkpoints with no ``quantized_layers`` table keep the previous
+        Checkpoints with no `quantized_layers` table keep the previous
         whole-model behaviour.
         """
         self._resolve_moe_overrides()
@@ -286,7 +289,12 @@ class DeepseekV4FP8Config(Fp8Config):
                         quant_config=self._get_nvfp4_config(),
                         moe_config=layer.moe_config,
                     )
-                return Mxfp4MoEMethod(layer.moe_config, activation_key=kMxfp8Dynamic)
+                # The checkpoint does not serialize an activation scheme for
+                # its experts; MXFP8 is only a default the user may override.
+                return Mxfp4MoEMethod(
+                    layer.moe_config,
+                    activation_key=resolve_default_moe_activation_key(kMxfp8Dynamic),
+                )
             # expert_dtype == "fp8": fall through to Fp8Config which
             # returns Fp8MoEMethod with block-wise float32 scales.
         return super().get_quant_method(layer, prefix)

@@ -181,6 +181,10 @@ def _make_sampling_runner(num_draft_tokens: int):
     runner.model = SimpleNamespace(
         compute_logits=MagicMock(return_value=torch.zeros(1, 4))
     )
+    runner.model_state = SimpleNamespace(
+        compute_sample_logits=runner.model.compute_logits
+    )
+    runner.masked_token_ids = None
     sampler_output = SimpleNamespace(
         num_sampled=torch.ones(1, dtype=torch.int32),
         num_rejected=torch.zeros(1, dtype=torch.int32),
@@ -341,11 +345,15 @@ def test_chunked_prefill_drafts_only_after_final_chunk(
         next_prefill_tokens=torch.zeros(1),
         draft_tokens=torch.zeros((1, 5), dtype=torch.int64),
     )
-    runner.model_state = SimpleNamespace(gather_mm_embeddings=MagicMock())
+    runner.model_state = SimpleNamespace(
+        supports_mm_inputs=False,
+        gather_mm_embeddings=MagicMock(),
+    )
     runner.postprocess_sampled = MagicMock()
     runner.sampler = SimpleNamespace(
         sampling_states=SimpleNamespace(
             temperature=SimpleNamespace(gpu=torch.ones(1)),
+            draft_temperature=SimpleNamespace(gpu=torch.ones(1)),
             seeds=SimpleNamespace(gpu=torch.zeros(1, dtype=torch.int64)),
         )
     )
@@ -359,8 +367,12 @@ def test_chunked_prefill_drafts_only_after_final_chunk(
     runner.kv_connector = SimpleNamespace(
         post_forward=MagicMock(return_value=None),
         finalize_step=MagicMock(),
+        transfer_results_taker=MagicMock(return_value=None),
+        requires_step_completion=False,
+        add_kv_checksums=lambda out: out,
     )
     runner.eplb = SimpleNamespace(step=MagicMock())
+    monkeypatch.setattr(runner, "draft_context", contextmanager(lambda: (yield)))
 
     monkeypatch.setattr(model_runner_module, "AsyncOutput", MagicMock())
 

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The PP sampled-token broadcast: which rows it carries, and how it is
-received."""
+"""The PP sampled-token broadcast: which rows it carries, and when non-last
+ranks post its receive."""
 
 from collections import deque
 from contextlib import contextmanager, nullcontext
@@ -338,11 +338,11 @@ def test_warmup_pp_decode_update_matches_serving_specialization(
 ):
     """The warmup launch must hit the same triton specialization as serving.
 
-    A mismatch means the first real ``update_pp_decode_requests`` recompiles
+    A mismatch means the first real `update_pp_decode_requests` recompiles
     mid-serving, where the in-flight broadcast NCCL kernel blocks the CUDA
     module load and deadlocks the pipeline. Serving consumes a received
-    payload through ``get_prev_sampled_outputs``; the warmup must call
-    ``post_update`` with identically shaped, strided and typed arguments.
+    payload through `get_prev_sampled_outputs`; the warmup must call
+    `post_update` with identically shaped, strided and typed arguments.
     """
     calls = []
     monkeypatch.setattr(model_runner, "post_update", lambda *args: calls.append(args))

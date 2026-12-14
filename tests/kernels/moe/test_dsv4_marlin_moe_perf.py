@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Direct W4A16/W4A8 Marlin comparison at DSV4 TP=2 prefill shapes."""
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Direct W4A16 Marlin vs W4A8 Humming comparison at DSV4 TP=2 prefill shapes."""
 
 from __future__ import annotations
 
@@ -8,15 +9,16 @@ import os
 import pytest
 import torch
 
-from vllm.model_executor.layers.fused_moe.experts.marlin_moe import fused_marlin_moe
-from vllm.model_executor.layers.quantization.dsv4_int import Dsv4Int4MoEMethod
-from vllm.model_executor.layers.quantization.utils.marlin_utils import (
-    marlin_act_int8_process_scales,
-    marlin_make_workspace_new,
-    marlin_moe_permute_scales,
+from vllm.model_executor.layers.fused_moe import FusedMoEConfig, RoutedExperts
+from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
+from vllm.model_executor.layers.quantization.dsv4_int import (
+    Dsv4Int4MoEMethod,
+    Dsv4IntConfig,
 )
-from vllm.scalar_type import scalar_types
-
+from vllm.transformers_utils.configs.dsv4.kernel_config import (
+    DENSE_EXPERTS_INT8_ACTIVATION,
+)
+from vllm.utils.import_utils import has_humming
 
 HIDDEN_SIZE = 4096
 INTERMEDIATE_SIZE = 2048
@@ -31,7 +33,7 @@ pytestmark = pytest.mark.skipif(
 
 def _elapsed_ms(call, iterations: int = 3) -> float:
     call()
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     begin = torch.cuda.Event(enable_timing=True)
     end = torch.cuda.Event(enable_timing=True)
     begin.record()
@@ -42,49 +44,55 @@ def _elapsed_ms(call, iterations: int = 3) -> float:
     return begin.elapsed_time(end) / iterations
 
 
-def _make_variant(
+def _make_layer(
     w13_source: torch.Tensor,
     w2_source: torch.Tensor,
     w13_scale_source: torch.Tensor,
     w2_scale_source: torch.Tensor,
     *,
-    input_dtype: torch.dtype | None,
-):
-    int8_activations = input_dtype is torch.int8
-    w13 = Dsv4Int4MoEMethod._repack_int4_for_marlin(
-        w13_source.clone(),
-        size_n=2 * INTERMEDIATE_SIZE,
-        size_k=HIDDEN_SIZE,
-        is_a_8bit=int8_activations,
+    int8_activations: bool,
+) -> tuple[RoutedExperts, Dsv4Int4MoEMethod]:
+    device = w13_source.device
+    experts = w13_source.shape[0]
+    quant_cfg = Dsv4IntConfig(
+        config_groups={
+            "experts_w4a16": {"weights": {"num_bits": 4, "type": "int"}},
+            "linears_w8a16": {"weights": {"num_bits": 8, "type": "int"}},
+        },
+        vllm={"kernels": [DENSE_EXPERTS_INT8_ACTIVATION] if int8_activations else []},
     )
-    w2 = Dsv4Int4MoEMethod._repack_int4_for_marlin(
-        w2_source.clone(),
-        size_n=HIDDEN_SIZE,
-        size_k=INTERMEDIATE_SIZE,
-        is_a_8bit=int8_activations,
+    moe_cfg = FusedMoEConfig(
+        num_experts=experts,
+        experts_per_token=TOPK,
+        hidden_dim=HIDDEN_SIZE,
+        intermediate_size_per_partition=INTERMEDIATE_SIZE,
+        num_local_experts=experts,
+        moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+        in_dtype=torch.bfloat16,
+        device=device,
     )
-    w13_scale = marlin_moe_permute_scales(
-        w13_scale_source.transpose(1, 2).contiguous(),
-        size_k=HIDDEN_SIZE,
-        size_n=2 * INTERMEDIATE_SIZE,
-        group_size=GROUP_SIZE,
-        is_a_8bit=int8_activations,
-    )
-    w2_scale = marlin_moe_permute_scales(
-        w2_scale_source.transpose(1, 2).contiguous(),
-        size_k=INTERMEDIATE_SIZE,
-        size_n=HIDDEN_SIZE,
-        group_size=GROUP_SIZE,
-        is_a_8bit=int8_activations,
-    )
-    global1 = global2 = None
-    if int8_activations:
-        w13_scale, global1 = marlin_act_int8_process_scales(w13_scale)
-        w2_scale, global2 = marlin_act_int8_process_scales(w2_scale)
-    return w13, w2, w13_scale, w2_scale, global1, global2
+    layer = RoutedExperts(
+        num_experts=experts,
+        top_k=TOPK,
+        hidden_size=HIDDEN_SIZE,
+        intermediate_size=INTERMEDIATE_SIZE,
+        params_dtype=torch.bfloat16,
+        quant_config=quant_cfg,
+    ).to(device)
+    layer.w13_weight.data.copy_(w13_source)
+    layer.w2_weight.data.copy_(w2_source)
+    layer.w13_weight_scale.data.copy_(w13_scale_source)
+    layer.w2_weight_scale.data.copy_(w2_scale_source)
+    method = Dsv4Int4MoEMethod(quant_cfg, moe_cfg)
+    method.num_experts = experts
+    method.hidden_size = HIDDEN_SIZE
+    method.intermediate_size = INTERMEDIATE_SIZE
+    method.process_weights_after_loading(layer)
+    return layer, method
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(not has_humming(), reason="requires humming for W4A8")
 @pytest.mark.parametrize("tokens", [1024, 8192])
 def test_dsv4_marlin_prefill_w4a16_vs_w4a8(tokens: int) -> None:
     torch.manual_seed(121 + tokens)
@@ -127,19 +135,19 @@ def test_dsv4_marlin_prefill_w4a16_vs_w4a8(tokens: int) -> None:
         + 0.001
     ).to(torch.bfloat16)
     variants = {
-        "w4a16": _make_variant(
+        "w4a16": _make_layer(
             w13_source,
             w2_source,
             w13_scales,
             w2_scales,
-            input_dtype=None,
+            int8_activations=False,
         ),
-        "w4a8": _make_variant(
+        "w4a8": _make_layer(
             w13_source,
             w2_source,
             w13_scales,
             w2_scales,
-            input_dtype=torch.int8,
+            int8_activations=True,
         ),
     }
     del w13_source, w2_source, w13_scales, w2_scales
@@ -149,33 +157,10 @@ def test_dsv4_marlin_prefill_w4a16_vs_w4a8(tokens: int) -> None:
     topk_ids = torch.randint(
         0, experts, (tokens, TOPK), dtype=torch.int32, device=device
     )
-    empty = torch.empty(experts, 0, dtype=torch.int32, device=device)
-    workspace = marlin_make_workspace_new(device, 4)
 
     def call(name: str):
-        w13, w2, s13, s2, global1, global2 = variants[name]
-        return fused_marlin_moe(
-            x,
-            w13,
-            w2,
-            None,
-            None,
-            s13,
-            s2,
-            topk_weights,
-            topk_ids,
-            quant_type_id=scalar_types.uint4b8.id,
-            global_num_experts=experts,
-            g_idx1=empty,
-            g_idx2=empty,
-            sort_indices1=empty,
-            sort_indices2=empty,
-            workspace=workspace,
-            is_k_full=True,
-            input_dtype=torch.int8 if name == "w4a8" else None,
-            input_global_scale1=global1,
-            input_global_scale2=global2,
-        )
+        layer, method = variants[name]
+        return method.apply(layer, x, topk_weights, topk_ids)
 
     outputs = {name: call(name) for name in variants}
     for name, output in outputs.items():

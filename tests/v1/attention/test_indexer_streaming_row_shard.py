@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Streaming indexer scoring must carry the weights of each TP-local row."""
+"""Streaming indexer scoring under ShardQ must carry each TP-local row's weights."""
 
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -19,19 +19,25 @@ def test_streaming_scores_use_matching_query_and_weight_rows(
     monkeypatch, rank, streaming
 ):
     sizes = [3, 2, 3]
+    start, end = sum(sizes[:rank]), sum(sizes[: rank + 1])
+    local_count = end - start
+    gather_indices = torch.arange(start, end, dtype=torch.int64)
     chunks = [
         SimpleNamespace(
-            token_start=start,
-            token_end=end,
-            cu_seqlen_ks=torch.zeros(end - start, dtype=torch.int32),
-            cu_seqlen_ke=torch.arange(start + 1, end + 1, dtype=torch.int32),
+            token_start=chunk_start,
+            token_end=chunk_end,
+            cu_seqlen_ks=torch.zeros(chunk_end - chunk_start, dtype=torch.int32),
+            cu_seqlen_ke=torch.arange(
+                start + chunk_start + 1, start + chunk_end + 1, dtype=torch.int32
+            ),
             local_cu_seq_lens=torch.tensor([0, 8], dtype=torch.int32),
             local_total_seq_lens=8,
             max_local_total_seq_lens=8,
+            max_seqlen_k=8,
             skip_kv_gather=True,
             pcp_deinterleave_idx=None,
         )
-        for start, end in [(0, 5), (5, 8)]
+        for chunk_start, chunk_end in [(0, 1), (1, local_count)]
     ]
     metadata = DeepseekV32IndexerMetadata(
         seq_lens=torch.tensor([8], dtype=torch.int32),
@@ -41,7 +47,11 @@ def test_streaming_scores_use_matching_query_and_weight_rows(
         num_decode_tokens=0,
         num_prefills=1,
         num_prefill_tokens=8,
-        prefill=SimpleNamespace(chunks=chunks, row_shard_sizes=sizes),
+        prefill=SimpleNamespace(
+            chunks=chunks,
+            shardq_gather_indices=gather_indices,
+            shardq_split=None,
+        ),
     )
     monkeypatch.setattr(
         indexer,
@@ -52,7 +62,6 @@ def test_streaming_scores_use_matching_query_and_weight_rows(
         ),
     )
     monkeypatch.setattr(indexer, "get_tensor_model_parallel_rank", lambda: rank)
-    monkeypatch.setattr(indexer, "_reserve_prefill_gather_workspace", lambda **kw: None)
     monkeypatch.setattr(indexer, "_merge_dcp_topk_global", lambda *args, **kw: None)
     monkeypatch.setattr(
         indexer, "indexer_streaming_topk_prefill_enabled", lambda: streaming
@@ -66,6 +75,7 @@ def test_streaming_scores_use_matching_query_and_weight_rows(
             is_xpu=lambda: False,
             fp8_dtype=lambda: torch.float8_e4m3fn,
             get_device_capability=lambda: SimpleNamespace(major=8, minor=6),
+            is_device_capability_family=lambda fam: fam == 80,
         ),
     )
     monkeypatch.setattr(
@@ -77,12 +87,9 @@ def test_streaming_scores_use_matching_query_and_weight_rows(
             ]
         ),
     )
-    # The upstream exchange test covers gathering. Keep the local output here
-    # so each rank's exact rows can be checked without a distributed runtime.
-    monkeypatch.setattr(indexer.PrefillRowShard, "exchange_topk", lambda *a: None)
     calls = []
 
-    def score(q, kv, weights, starts, ends, out, topk):
+    def score(q, kv, weights, starts, ends, out, topk, **kwargs):
         row_ids = q[:, 0, 0].float()
         torch.testing.assert_close(weights[:, 0], row_ids + 100)
         torch.testing.assert_close(ends, row_ids.to(torch.int32) + 1)
@@ -125,10 +132,8 @@ def test_streaming_scores_use_matching_query_and_weight_rows(
     if not streaming:
         assert calls == []
         return
-    start, end = sum(sizes[:rank]), sum(sizes[: rank + 1])
     assert calls == list(range(start, end))
     torch.testing.assert_close(
-        out[start:end], weights[start:end].to(torch.int32).expand(-1, 2)
+        out[:local_count], weights[start:end].to(torch.int32).expand(-1, 2)
     )
-    assert torch.all(out[:start] == -1)
-    assert torch.all(out[end:] == -1)
+    assert torch.all(out[local_count:] == -1)

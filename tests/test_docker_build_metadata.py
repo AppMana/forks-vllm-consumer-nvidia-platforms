@@ -2,17 +2,17 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Build metadata that no runtime test can reach.
 
-``docker/versions.json`` is generated from the Dockerfile's ARG defaults and
-fed back to ``docker buildx bake`` as the build's variable set. When it goes
+`docker/versions.json` is generated from the Dockerfile's ARG defaults and
+fed back to `docker buildx bake` as the build's variable set. When it goes
 stale the bake build silently produces a *different* image from the plain
-``docker build``: a248f91ec5 found it still carrying the pre-fork
-``TORCH_CUDA_ARCH_LIST`` with no ``12.1a``, i.e. an image with no GB10 SASS
+`docker build`: a248f91ec5 found it still carrying the pre-fork
+`TORCH_CUDA_ARCH_LIST` with no `12.1a`, i.e. an image with no GB10 SASS
 at all.
 
 The sparkinfer install has the same shape of failure: its setup.py builds the
-AOT CUDA extensions only if it can import ``torch.utils.cpp_extension`` and
+AOT CUDA extensions only if it can import `torch.utils.cpp_extension` and
 falls back to a pure-Python install otherwise, silently, so building under
-isolation ships zero ``.so`` and the first collective runs nvcc inside a live
+isolation ships zero `.so` and the first collective runs nvcc inside a live
 request (419d9d92b6).
 
 Both are text checks and cost nothing.
@@ -59,7 +59,7 @@ RUNTIME_OVERLAY_FILES = (
 
 
 def dockerfile_arg_defaults(name: str) -> list[str]:
-    """Every ``ARG <name>=<default>`` default in the Dockerfile, unquoted."""
+    """Every `ARG <name>=<default>` default in the Dockerfile, unquoted."""
     pattern = re.compile(
         rf"^\s*ARG\s+{re.escape(name)}=(.*?)\s*$", re.IGNORECASE | re.MULTILINE
     )
@@ -78,7 +78,7 @@ def bake_variable_default(name: str) -> str:
 
 
 def bake_hcl_variable_default(name: str) -> str:
-    """The ``default = "..."`` of a top-level ``variable`` block in the bake file."""
+    """The `default = "..."` of a top-level `variable` block in the bake file."""
     pattern = re.compile(
         rf'variable\s+"{re.escape(name)}"\s*\{{[^}}]*?default\s*=\s*"([^"]*)"',
         re.DOTALL,
@@ -141,7 +141,7 @@ def test_torch_cuda_arch_list_covers_both_platforms(arch: str) -> None:
 
 
 def test_versions_json_matches_the_dockerfile() -> None:
-    """``docker buildx bake`` must not build something else.
+    """`docker buildx bake` must not build something else.
 
     Would have caught a248f91ec5: versions.json still carried the pre-fork
     arch list, so a bake build produced an image with no GB10 SASS.
@@ -320,14 +320,22 @@ def test_sm86_skips_high_end_cuda_external_projects() -> None:
     assert "8.6" not in match.group("supported").split(";")
     body = match.group("body")
     assert "if(VLLM_HIGH_END_EXTERNAL_ARCHS)" in body
-    for project in ("deepgemm", "fmha_sm100", "flashmla", "qutlass", "tml_fa4"):
+    for project in (
+        "deepgemm",
+        "deepselect",
+        "fmha_sm100",
+        "flashmla",
+        "flashkda",
+        "tml_fa4",
+    ):
         assert f"include(cmake/external_projects/{project}.cmake)" in body
     for target in (
         "_deep_gemm_C",
+        "_deepselect_C",
         "fmha_sm100",
         "_flashmla_C",
         "_flashmla_extension_C",
-        "_qutlass_C",
+        "_flashkda_C",
         "tml_fa4",
     ):
         assert f"add_custom_target({target})" in body
@@ -371,13 +379,13 @@ def test_deepep_disabled_marker_reaches_the_final_image() -> None:
 
 
 def test_bake_hcl_arch_list_matches_the_dockerfile() -> None:
-    """``docker buildx bake`` reads the .hcl even when versions.json is absent.
+    """`docker buildx bake` reads the .hcl even when versions.json is absent.
 
-    ``docker/docker-bake.hcl`` declares its own ``TORCH_CUDA_ARCH_LIST``
-    default and ``_common`` passes it into every target as
-    ``torch_cuda_arch_list``, so it *overrides* the Dockerfile ARG. The
-    README-documented ``cd docker && docker buildx bake`` passes no
-    ``-f docker/versions.json``, so versions.json cannot rescue a stale value
+    `docker/docker-bake.hcl` declares its own `TORCH_CUDA_ARCH_LIST`
+    default and `_common` passes it into every target as
+    `torch_cuda_arch_list`, so it *overrides* the Dockerfile ARG. The
+    README-documented `cd docker && docker buildx bake` passes no
+    `-f docker/versions.json`, so versions.json cannot rescue a stale value
     here. This is the a248f91ec5 failure mode at a third location.
     """
     dockerfile_default = dockerfile_arg_defaults("torch_cuda_arch_list")[0]
@@ -412,45 +420,47 @@ def test_cuda13_supported_arch_filter_preserves_sm121a(tmp_path: Path) -> None:
     launched but returned corrupt values, so checking the Docker ARG alone is
     insufficient.
     """
-    cuda13_branch = re.search(
-        r"CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13\.0\).*?"
+    cuda13_branches = re.findall(
+        r"CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13\.\d+\)\s*"
+        r"(?:#[^\n]*\n\s*)*"
         r'set\(CUDA_SUPPORTED_ARCHS "([^"]+)"\)',
         CMAKE_LISTS.read_text(encoding="utf-8"),
-        re.DOTALL,
     )
-    assert cuda13_branch, "could not find the CUDA >= 13 supported-arch list"
-    supported_archs = cuda13_branch.group(1)
+    assert len(cuda13_branches) >= 2, (
+        "could not find both CUDA >= 13.4 and CUDA >= 13.0 supported-arch lists"
+    )
 
-    script = tmp_path / "check-sm121-filter.cmake"
-    script.write_text(
-        "cmake_minimum_required(VERSION 3.26)\n"
-        f'include("{CMAKE_UTILS.as_posix()}")\n'
-        "cuda_archs_loose_intersection("
-        f'FILTERED "{supported_archs}" "8.6;12.1a")\n'
-        "list(LENGTH FILTERED FILTERED_COUNT)\n"
-        'if(NOT "8.6" IN_LIST FILTERED OR '
-        'NOT "12.1a" IN_LIST FILTERED OR '
-        "NOT FILTERED_COUNT EQUAL 2)\n"
-        '  message(FATAL_ERROR "SM121 collapsed to: ${FILTERED}")\n'
-        "endif()\n",
-        encoding="utf-8",
-    )
-    subprocess.run(
-        ["cmake", "-P", str(script)],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
+    for idx, supported_archs in enumerate(cuda13_branches):
+        script = tmp_path / f"check-sm121-filter-{idx}.cmake"
+        script.write_text(
+            "cmake_minimum_required(VERSION 3.26)\n"
+            f'include("{CMAKE_UTILS.as_posix()}")\n'
+            "cuda_archs_loose_intersection("
+            f'FILTERED "{supported_archs}" "8.6;12.1a")\n'
+            "list(LENGTH FILTERED FILTERED_COUNT)\n"
+            'if(NOT "8.6" IN_LIST FILTERED OR '
+            'NOT "12.1a" IN_LIST FILTERED OR '
+            "NOT FILTERED_COUNT EQUAL 2)\n"
+            '  message(FATAL_ERROR "SM121 collapsed to: ${FILTERED}")\n'
+            "endif()\n",
+            encoding="utf-8",
+        )
+        subprocess.run(
+            ["cmake", "-P", str(script)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
 
 
 def test_gdrcopy_os_version_tracks_ubuntu_version() -> None:
     """The gdrcopy .deb is per-distro-release and the URL is built from this.
 
-    ``tools/install_gdrcopy.sh`` interpolates ``GDRCOPY_OS_VERSION`` into both
+    `tools/install_gdrcopy.sh` interpolates `GDRCOPY_OS_VERSION` into both
     the download path and the package filename. Upstream defaults it to
-    ``Ubuntu22_04`` and corrects it only inside the ``-ubuntu2404`` bake
+    `Ubuntu22_04` and corrects it only inside the `-ubuntu2404` bake
     targets; this fork's base image is 24.04, so the Dockerfile default has to
-    carry the correction or every plain ``openai``/``test`` build installs the
+    carry the correction or every plain `openai`/`test` build installs the
     22.04 package into a 24.04 image.
     """
     ubuntu_version = dockerfile_arg_defaults("UBUNTU_VERSION")[0]

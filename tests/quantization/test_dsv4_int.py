@@ -38,7 +38,6 @@ from vllm.model_executor.layers.quantization.dsv4_int import (
     requantize_mxfp4_to_int4_w4a16,
 )
 from vllm.model_executor.layers.quantization.utils.marlin_utils import (
-    marlin_act_int8_process_scales,
     marlin_make_workspace_new,
     marlin_moe_permute_scales,
 )
@@ -1059,8 +1058,8 @@ def test_requant_checkpoint_rewrites_remapped_layers_and_quant_config(tmp_path):
                 ".fused_indexer_q_rope_quant_int8"
             ),
             (
-                "vllm.model_executor.layers.quantization.utils.marlin_utils"
-                ".marlin_act_int8_process_scales"
+                "vllm.model_executor.layers.quantization.utils.humming.moe"
+                ".convert_to_humming_moe_kernel_format"
             ),
             ("vllm.model_executor.layers.sparse_attn_indexer.streaming_prefill_topk"),
         ],
@@ -1461,61 +1460,92 @@ def test_int4_moe_marlin_matches_dequant_reference(input_dtype):
 
     w13_q = torch.cat([w1_q, w3_q], dim=1).contiguous()
     w13_s = torch.cat([w1_s, w3_s], dim=1).contiguous()
-    # _repack_int4_for_marlin consumes its input (in-place storage reuse);
-    # clone so the dequant reference below still sees the original payload.
-    w13_marlin = Dsv4Int4MoEMethod._repack_int4_for_marlin(
-        w13_q.clone(),
-        size_n=2 * intermediate_size,
-        size_k=hidden_size,
-        is_a_8bit=is_a_8bit,
-    )
-    w2_marlin = Dsv4Int4MoEMethod._repack_int4_for_marlin(
-        w2_q.clone(),
-        size_n=hidden_size,
-        size_k=intermediate_size,
-        is_a_8bit=is_a_8bit,
-    )
-    w13_scale = marlin_moe_permute_scales(
-        w13_s.transpose(1, 2).contiguous(),
-        size_k=hidden_size,
-        size_n=2 * intermediate_size,
-        group_size=group_size,
-        is_a_8bit=is_a_8bit,
-    )
-    w2_scale = marlin_moe_permute_scales(
-        w2_s.transpose(1, 2).contiguous(),
-        size_k=intermediate_size,
-        size_n=hidden_size,
-        group_size=group_size,
-        is_a_8bit=is_a_8bit,
-    )
-
-    w13_input_global_scale = w2_input_global_scale = None
-    if input_dtype == torch.int8:
-        w13_scale, w13_input_global_scale = marlin_act_int8_process_scales(w13_scale)
-        w2_scale, w2_input_global_scale = marlin_act_int8_process_scales(w2_scale)
-
     x = torch.randn(m, hidden_size, dtype=dtype, device=device) * 0.1
     score = torch.randn(m, num_experts, dtype=torch.float32, device=device)
     topk_weights, topk_ids = torch.topk(torch.softmax(score, dim=-1), k=2)
     topk_ids = topk_ids.to(torch.int32)
-    actual = fused_marlin_moe(
-        x,
-        w13_marlin,
-        w2_marlin,
-        None,
-        None,
-        w13_scale,
-        w2_scale,
-        topk_weights,
-        topk_ids,
-        quant_type_id=scalar_types.uint4b8.id,
-        global_num_experts=num_experts,
-        workspace=marlin_make_workspace_new(device, 4),
-        input_dtype=input_dtype,
-        input_global_scale1=w13_input_global_scale,
-        input_global_scale2=w2_input_global_scale,
-    )
+
+    if input_dtype == torch.int8:
+        from vllm.model_executor.layers.fused_moe import FusedMoEConfig, RoutedExperts
+        from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
+        from vllm.utils.import_utils import has_humming
+
+        if not has_humming():
+            pytest.skip("requires humming for W4A8 INT8 routed experts")
+        moe_cfg = FusedMoEConfig(
+            num_experts=num_experts,
+            experts_per_token=2,
+            hidden_dim=hidden_size,
+            intermediate_size_per_partition=intermediate_size,
+            num_local_experts=num_experts,
+            moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+            in_dtype=dtype,
+            device=device,
+        )
+        quant_cfg = Dsv4IntConfig(
+            config_groups={
+                "experts_w4a16": {"weights": {"num_bits": 4, "type": "int"}},
+                "linears_w8a16": {"weights": {"num_bits": 8, "type": "int"}},
+            },
+            vllm={"kernels": [dsv4_int_module.DENSE_EXPERTS_INT8_ACTIVATION]},
+        )
+        method = Dsv4Int4MoEMethod(quant_cfg, moe_cfg)
+        layer = RoutedExperts(
+            num_experts=num_experts,
+            top_k=2,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            params_dtype=dtype,
+            quant_config=quant_cfg,
+        ).to(device)
+        layer.w13_weight.data.copy_(w13_q)
+        layer.w13_weight_scale.data.copy_(w13_s)
+        layer.w2_weight.data.copy_(w2_q)
+        layer.w2_weight_scale.data.copy_(w2_s)
+        method.num_experts = num_experts
+        method.hidden_size = hidden_size
+        method.intermediate_size = intermediate_size
+        method.process_weights_after_loading(layer)
+        actual = method.apply(layer, x, topk_weights, topk_ids)
+    else:
+        # _repack_int4_for_marlin consumes its input (in-place storage reuse);
+        # clone so the dequant reference below still sees the original payload.
+        w13_marlin = Dsv4Int4MoEMethod._repack_int4_for_marlin(
+            w13_q.clone(),
+            size_n=2 * intermediate_size,
+            size_k=hidden_size,
+        )
+        w2_marlin = Dsv4Int4MoEMethod._repack_int4_for_marlin(
+            w2_q.clone(),
+            size_n=hidden_size,
+            size_k=intermediate_size,
+        )
+        w13_scale = marlin_moe_permute_scales(
+            w13_s.transpose(1, 2).contiguous(),
+            size_k=hidden_size,
+            size_n=2 * intermediate_size,
+            group_size=group_size,
+        )
+        w2_scale = marlin_moe_permute_scales(
+            w2_s.transpose(1, 2).contiguous(),
+            size_k=intermediate_size,
+            size_n=hidden_size,
+            group_size=group_size,
+        )
+        actual = fused_marlin_moe(
+            x,
+            w13_marlin,
+            w2_marlin,
+            None,
+            None,
+            w13_scale,
+            w2_scale,
+            topk_weights,
+            topk_ids,
+            quant_type_id=scalar_types.uint4b8.id,
+            global_num_experts=num_experts,
+            workspace=marlin_make_workspace_new(device, 4),
+        )
 
     reference = torch.zeros_like(actual)
     for token in range(m):

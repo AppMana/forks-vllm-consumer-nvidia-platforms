@@ -2,7 +2,7 @@
   "_comment": "Auto-generated from Dockerfile ARGs. Do not edit manually. Run: python tools/generate_versions_json.py",
   "variable": {
     "CUDA_VERSION": {
-      "default": "13.0.3"
+      "default": "13.2.1"
     },
     "PYTHON_VERSION": {
       "default": "3.12"
@@ -14,13 +14,25 @@
       "default": "false"
     },
     "NCCL_VERSION": {
-      "default": "2.31.2"
+      "default": "2.32.3"
+    },
+    "CUBLAS_VERSION": {
+      "default": "13.8.2.12"
+    },
+    "INSTALL_EFA": {
+      "default": "false"
+    },
+    "EFA_INSTALLER_VERSION": {
+      "default": "1.51.0"
+    },
+    "EFA_INSTALLER_SHA256": {
+      "default": "83993044fa4df3dc2f8b5c2f7051d61b9689441be023a2c92ea51d3f53f2465c"
     },
     "BUILD_BASE_IMAGE": {
-      "default": "nvidia/cuda:13.0.3-devel-ubuntu24.04"
+      "default": "nvidia/cuda:13.2.1-devel-ubuntu24.04"
     },
     "FINAL_BASE_IMAGE": {
-      "default": "nvidia/cuda:13.0.3-devel-ubuntu24.04"
+      "default": "nvidia/cuda:13.2.1-devel-ubuntu24.04"
     },
     "APPMANA_NCCL_GENCODE": {
       "default": "-gencode=arch=compute_86,code=sm_86 -gencode=arch=compute_121,code=sm_121 -gencode=arch=compute_121,code=compute_121"
@@ -73,9 +85,6 @@
     "VLLM_SKIP_FLASH_ATTN_BUILD": {
       "default": "0"
     },
-    "BUILD_NIXL": {
-      "default": "false"
-    },
     "SCCACHE_BUCKET_NAME": {
       "default": "vllm-build-sccache"
     },
@@ -104,7 +113,7 @@
       "default": "cuda"
     },
     "DEEPEP_COMMIT_HASH": {
-      "default": "d4f41e4e93"
+      "default": "a56d6156febcd9976e55adc85b5155bfac9f28f8"
     },
     "GIT_REPO_CHECK": {
       "default": "0"
@@ -125,7 +134,7 @@
       "default": ">=1.0.17"
     },
     "RUNAI_MODEL_STREAMER_VERSION": {
-      "default": ">=0.15.7"
+      "default": ">=0.17.1"
     },
     "GGUF_VERSION": {
       "default": ">=0.19.0"

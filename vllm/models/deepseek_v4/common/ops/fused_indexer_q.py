@@ -91,7 +91,7 @@ def _round_clamp_int8(v):
 class FusedIndexerQRopeQuantTritonKernel(
     VllmTritonJitKernel["FusedIndexerQRopeQuantTritonKernel.CompileKey"]
 ):
-    @dataclass(frozen=True)
+    @dataclass(frozen=True, slots=True)
     class CompileKey:
         dtype: torch.dtype
         num_heads: int
@@ -242,7 +242,7 @@ class FusedIndexerQRopeQuantTritonKernel(
             index_weights,
         )
 
-    def dispatch(  # type: ignore[override]
+    def dispatch(
         self,
         *,
         dtype: torch.dtype,
@@ -388,7 +388,7 @@ def _indexer_weights_out_dtypes(vllm_config: Any) -> tuple[torch.dtype, ...]:
 class FusedIndexerQRopeMxFp4TritonKernel(
     VllmTritonJitKernel["FusedIndexerQRopeMxFp4TritonKernel.CompileKey"]
 ):
-    @dataclass(frozen=True)
+    @dataclass(frozen=True, slots=True)
     class CompileKey:
         dtype: torch.dtype
         weights_out_dtype: torch.dtype
@@ -507,7 +507,7 @@ class FusedIndexerQRopeMxFp4TritonKernel(
             index_weights,
         )
 
-    def dispatch(  # type: ignore[override]
+    def dispatch(
         self,
         *,
         dtype: torch.dtype,
@@ -702,14 +702,14 @@ def fused_indexer_q_rope_quant_int8(
     """Fused RoPE + symmetric INT8 quant of the indexer query (s8 x s8 IMMA).
 
     Output is a symmetric INT8 tensor (NOT fp8); the per-(token, head) q scale
-    is folded into ``index_weights_out`` identically to the fp8 path.
+    is folded into `index_weights_out` identically to the fp8 path.
     cuTeDSL/fp8 fast paths are fp8-only, so this always uses the Triton kernel.
 
-    This is the registry symbol for the ``indexer_query_int8`` role of the
-    AppMana DSV4 kernel config block (``"vllm"`` in the checkpoint
+    This is the registry symbol for the `indexer_query_int8` role of the
+    AppMana DSV4 kernel config block (`"vllm"` in the checkpoint
     config.json); membership of
-    ``vllm.models.deepseek_v4.common.ops.fused_indexer_q.fused_indexer_q_rope_quant_int8``
-    in ``vllm.kernels`` activates the integer-MMA indexer query (and
+    `vllm.models.deepseek_v4.common.ops.fused_indexer_q.fused_indexer_q_rope_quant_int8`
+    in `vllm.kernels` activates the integer-MMA indexer query (and
     requires the INT8 indexer cache).
     """
     if index_weights_out is None:
@@ -754,7 +754,7 @@ def fused_indexer_q_rope_quant(
 ]:
     """Fused RoPE + quantize Q for the sparse indexer.
 
-    ``weights_out_dtype`` is the dtype the downstream scoring kernel takes:
+    `weights_out_dtype` is the dtype the downstream scoring kernel takes:
     fp32 for the dense MQA-logits kernels, bf16 for DeepGEMM's sparse
     MQA-logits kernels (CUDA MXFP4 path only).
 
@@ -918,7 +918,7 @@ def fused_indexer_q_rope_quant(
             index_weights_out,
         )
     elif current_platform.is_cpu():
-        from vllm._custom_ops import fused_indexer_q_rope_quant_cpu
+        from vllm._cpu_ops import fused_indexer_q_rope_quant_cpu
 
         fused_indexer_q_rope_quant_cpu(
             positions.contiguous(),

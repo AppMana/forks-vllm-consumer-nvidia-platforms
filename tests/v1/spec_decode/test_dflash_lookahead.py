@@ -7,27 +7,26 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-from tests.v1.core.utils import create_requests
+from tests.v1.core.utils import create_requests, new_kv_cache_group
 from vllm.config import (
     CacheConfig,
+    KVTransferConfig,
     ModelConfig,
     ParallelConfig,
     SchedulerConfig,
     SpeculativeConfig,
     VllmConfig,
 )
+from vllm.model_executor.layers.mamba.abstract import get_mamba_num_speculative_blocks
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
 )
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.worker.gpu.spec_decode.dflash import speculator as dflash_module
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
-from vllm.v1.worker.gpu_model_runner import GPUModelRunner
 
-# Matches defaults from tests/v1/spec_decode/test_eagle.py
 DFLASH_TARGET_DIR = "Qwen/Qwen3-8B"
 DFLASH_DRAFT_DIR = "z-lab/Qwen3-8B-DFlash-b16"
 
@@ -36,24 +35,26 @@ NUM_BLOCKS = 8
 NUM_SPECULATIVE_TOKENS = 3
 
 
-def _dflash_speculative_config(num_speculative_tokens: int) -> SpeculativeConfig:
+def _dflash_speculative_config(
+    num_speculative_tokens: int, **kwargs
+) -> SpeculativeConfig:
     model_config = ModelConfig(
-        model=DFLASH_TARGET_DIR,
-        runner="generate",
-        max_model_len=100,
-        trust_remote_code=True,
+        model=DFLASH_TARGET_DIR, runner="generate", max_model_len=100
     )
+    kwargs.setdefault("model", DFLASH_DRAFT_DIR)
+    kwargs.setdefault("method", "dflash")
     return SpeculativeConfig(
         target_model_config=model_config,
         target_parallel_config=ParallelConfig(),
-        model=DFLASH_DRAFT_DIR,
-        method="dflash",
         num_speculative_tokens=num_speculative_tokens,
+        **kwargs,
     )
 
 
-def _create_dflash_scheduler(num_speculative_tokens: int) -> Scheduler:
-    speculative_config = _dflash_speculative_config(num_speculative_tokens)
+def _create_dflash_scheduler(
+    num_speculative_tokens: int, enable_prefix_caching: bool = False, **kwargs
+) -> Scheduler:
+    speculative_config = _dflash_speculative_config(num_speculative_tokens, **kwargs)
     model_config = speculative_config.target_model_config
     scheduler_config = SchedulerConfig(
         max_num_seqs=16,
@@ -65,22 +66,33 @@ def _create_dflash_scheduler(num_speculative_tokens: int) -> Scheduler:
         block_size=BLOCK_SIZE,
         gpu_memory_utilization=0.9,
         cache_dtype="auto",
-        enable_prefix_caching=False,
+        enable_prefix_caching=enable_prefix_caching,
     )
+    kv_transfer_config = None
+    if (
+        speculative_config.prefill_context_kv_only
+        or speculative_config.prefill_skip_draft_verification
+    ):
+        kv_transfer_config = KVTransferConfig(
+            kv_connector="ExampleConnector",
+            kv_role="kv_producer",
+            kv_connector_extra_config={"shared_storage_path": "local_storage"},
+        )
     vllm_config = VllmConfig(
         scheduler_config=scheduler_config,
         model_config=model_config,
         cache_config=cache_config,
         parallel_config=ParallelConfig(),
         speculative_config=speculative_config,
+        kv_transfer_config=kv_transfer_config,
     )
     kv_cache_config = KVCacheConfig(
         num_blocks=NUM_BLOCKS,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(
+            new_kv_cache_group(
                 ["layer"],
-                FullAttentionSpec(
+                AttentionSpec(
                     block_size=BLOCK_SIZE,
                     num_kv_heads=1,
                     head_size=1,
@@ -94,7 +106,7 @@ def _create_dflash_scheduler(num_speculative_tokens: int) -> Scheduler:
         vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,
         block_size=BLOCK_SIZE,
-        log_stats=True,
+        collect_stats=True,
         structured_output_manager=StructuredOutputManager(vllm_config),
     )
 
@@ -118,6 +130,89 @@ def test_dflash_prefill_reserves_lookahead_blocks():
     assert len(output.scheduled_new_reqs[0].block_ids[0]) == 2
 
 
+@pytest.mark.parametrize(
+    ("prefill_context_kv_only", "num_spec_tokens", "num_blocks"),
+    [(True, 0, 1), (False, NUM_SPECULATIVE_TOKENS, 2)],
+)
+def test_dflash_prefill_context_kv_only_schedules_no_drafts(
+    monkeypatch, prefill_context_kv_only, num_spec_tokens, num_blocks
+):
+    # The drafter only stores its context K/V (MRV2): no drafts, and no
+    # lookahead block past the prompt's.
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+    scheduler = _create_dflash_scheduler(
+        NUM_SPECULATIVE_TOKENS, prefill_context_kv_only=prefill_context_kv_only
+    )
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=BLOCK_SIZE,
+        block_size=BLOCK_SIZE,
+    )
+    scheduler.add_request(request)
+
+    output = scheduler.schedule()
+
+    assert output.num_spec_tokens_to_schedule == num_spec_tokens
+    assert len(output.scheduled_new_reqs[0].block_ids[0]) == num_blocks
+
+
+@pytest.mark.parametrize(
+    ("context_kv_only", "skip_verification", "scratch", "lookahead"),
+    [(True, False, 3, 0), (False, True, 0, 4), (True, True, 0, 0)],
+)
+def test_prefill_full_prefix_hit_is_not_padded(
+    context_kv_only, skip_verification, scratch, lookahead
+):
+    """DFlash context KV and target Mamba scratch are independent reservations."""
+    scheduler = _create_dflash_scheduler(
+        NUM_SPECULATIVE_TOKENS,
+        enable_prefix_caching=True,
+        prefill_context_kv_only=context_kv_only,
+        prefill_skip_draft_verification=skip_verification,
+    )
+    first, second = create_requests(
+        num_requests=2,
+        num_tokens=2 * BLOCK_SIZE + 1,
+        block_size=BLOCK_SIZE,
+        same_prompt=True,
+    )
+    scheduler.add_request(first)
+    scheduler.schedule()
+    scheduler.add_request(second)
+
+    output = scheduler.schedule()
+
+    assert output.num_scheduled_tokens[second.request_id] == 1
+    assert not output.scheduled_spec_decode_tokens
+    assert get_mamba_num_speculative_blocks(scheduler.vllm_config) == scratch
+    assert scheduler.num_lookahead_tokens == lookahead
+
+
+def test_prefill_context_kv_only_config():
+    config = _dflash_speculative_config(
+        NUM_SPECULATIVE_TOKENS,
+        prefill_context_kv_only=True,
+        enable_adaptive_verification=True,
+        num_speculative_tokens_per_batch_size=[(1, 16, 1)],
+    )
+    # Nothing is drafted, so the options for verifying drafts are turned off.
+    assert not config.enable_adaptive_verification
+    assert config.num_speculative_tokens_per_batch_size is None
+    assert config.num_speculative_tokens == NUM_SPECULATIVE_TOKENS
+
+    # Only an instance that sends KV has a decode instance to read it.
+    with pytest.raises(ValueError, match="produces KV"):
+        VllmConfig(model_config=config.target_model_config, speculative_config=config)
+
+    with pytest.raises(ValueError, match="prefill_context_kv_only is not supported"):
+        _dflash_speculative_config(
+            NUM_SPECULATIVE_TOKENS,
+            model=None,
+            method="ngram",
+            prefill_context_kv_only=True,
+        )
+
+
 def test_dflash_first_prefill_query_window_fits_allocated_blocks():
     scheduler = _create_dflash_scheduler(NUM_SPECULATIVE_TOKENS)
 
@@ -135,35 +230,15 @@ def test_dflash_first_prefill_query_window_fits_allocated_blocks():
     assert all(pos // BLOCK_SIZE < len(block_ids) for pos in query_positions)
 
 
-def test_dflash_drafter_window_reserves_bonus_token():
-    # DFlash's drafter window is num_spec + 1 (the extra slot is the bonus token),
-    # so max_seq_len + num_spec + 1 must stay within the draft model's max len.
-    input_fits_in_drafter = GPUModelRunner._input_fits_in_drafter
-    dflash_runner = SimpleNamespace(
-        num_spec_tokens=NUM_SPECULATIVE_TOKENS,
-        effective_drafter_max_model_len=100,
-        speculative_config=_dflash_speculative_config(NUM_SPECULATIVE_TOKENS),
-    )
-    # window = 4, so 96 fits (96 + 4 == 100) but 97 does not (97 + 4 == 101)
-    assert input_fits_in_drafter(dflash_runner, SimpleNamespace(max_seq_len=96))
-    assert not input_fits_in_drafter(dflash_runner, SimpleNamespace(max_seq_len=97))
-    assert not input_fits_in_drafter(dflash_runner, None)
-
-    # Other drafters don't reserve the bonus token, so 97 fits (97 + 3 == 100).
-    plain_runner = SimpleNamespace(
-        num_spec_tokens=NUM_SPECULATIVE_TOKENS,
-        effective_drafter_max_model_len=100,
-        speculative_config=SimpleNamespace(use_dflash=lambda: False),
-    )
-    assert input_fits_in_drafter(plain_runner, SimpleNamespace(max_seq_len=97))
-
-
 @pytest.mark.parametrize("generate_draft", [False, True])
 def test_dflash_context_update_only_drafts_when_requested(
     monkeypatch,
     generate_draft: bool,
 ) -> None:
     speculator = object.__new__(DFlashSpeculator)
+    speculator.vllm_config = SimpleNamespace(parallel_config=ParallelConfig())
+    speculator.context_kv_only = False
+    speculator.pcp_manager = None
     speculator.num_query_per_req = 5
     speculator.num_speculative_steps = 5
     speculator.max_model_len = 8192
@@ -171,26 +246,34 @@ def test_dflash_context_update_only_drafts_when_requested(
     speculator.max_num_tokens = 1024
     speculator.parallel_drafting_token_id = 1
     speculator.hidden_states = torch.zeros((1024, 4))
+    speculator._aux_staging = None
     speculator.context_positions = torch.zeros(1024, dtype=torch.int64)
     speculator.sample_indices = torch.zeros(5, dtype=torch.int64)
     speculator.sample_pos = torch.zeros(5, dtype=torch.int64)
     speculator.sample_idx_mapping = torch.zeros(5, dtype=torch.int32)
+    speculator.temperature = torch.ones(1)
+    speculator.seeds = torch.zeros(1, dtype=torch.int64)
     speculator.sample_from_anchor = True
     speculator.input_buffers = SimpleNamespace()
     speculator.block_tables = SimpleNamespace(
         slot_mappings=torch.zeros((1, 1024), dtype=torch.int64),
         input_block_tables=[torch.zeros((1, 64), dtype=torch.int32)],
-        kernel_block_sizes=[16],
+        block_sizes=[16],
+        cp_rank=0,
+        cp_interleave=1,
     )
+    speculator.dcp_size = 1
+    speculator.attn_groups = [[SimpleNamespace(kernel_block_stride=0)]]
     speculator.draft_kv_cache_group_id = 0
     speculator.draft_kv_cache_group_ids = [0]
     speculator._context_slot_mappings = [torch.zeros(1024, dtype=torch.int64)]
     speculator._layer_group_idx = None
     speculator._group_causal = True
+    speculator.supports_decode_metadata_update = False
     speculator.model = SimpleNamespace(precompute_and_store_context_kv=MagicMock())
-    speculator._copy_request_inputs = MagicMock()
+    speculator.prepare_context_anchor = MagicMock()
     speculator._prepare_eplb_forward = MagicMock()
-    speculator._build_draft_attn_metadata = MagicMock(return_value={})
+    speculator._build_uniform_attn_metadata = MagicMock(return_value={})
     speculator._generate_draft = MagicMock()
     speculator._prof = None
     speculator.draft_tokens = torch.zeros((1, 5), dtype=torch.int64)
@@ -202,6 +285,7 @@ def test_dflash_context_update_only_drafts_when_requested(
     input_batch = SimpleNamespace(
         num_reqs=1,
         num_tokens=896,
+        query_start_loc=torch.tensor([0, 896], dtype=torch.int32),
         seq_lens_cpu_upper_bound=torch.tensor([896], dtype=torch.int32),
         idx_mapping=torch.tensor([0], dtype=torch.int32),
     )

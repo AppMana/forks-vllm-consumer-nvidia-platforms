@@ -228,7 +228,7 @@ def test_kernel_warmup_runs_model_agnostic_zero_kv_warmup(monkeypatch, use_v2):
     worker.model_runner.attn_groups = []
     monkeypatch.setattr(kernel_warmup, "qwen_triton_warmup", Mock())
     monkeypatch.setattr(kernel_warmup, "qwen_vl_triton_warmup", Mock())
-    monkeypatch.setattr(kernel_warmup, "mamba_triton_warmup", Mock())
+    monkeypatch.setattr(kernel_warmup, "replayssm_lifecycle_warmup", Mock())
     monkeypatch.setattr(kernel_warmup, "deepseek_v4_mhc_warmup", Mock())
     monkeypatch.setattr(
         kernel_warmup, "flashinfer_sparse_mla_decode_autotune_warmup", Mock()

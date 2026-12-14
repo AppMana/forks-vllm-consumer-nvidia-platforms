@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Warm up spec-decode rejection-sampler Triton kernels.
 
-The rejection sampler kernels (``_compute_local_logits_stats_kernel``,
-``_rejection_kernel``, ``_resample_kernel``) are JIT-compiled by Triton on
+The rejection sampler kernels (`_compute_local_logits_stats_kernel`,
+`_rejection_kernel`, `_resample_kernel`) are JIT-compiled by Triton on
 first use. Without warmup, the first spec-decode request pays a multi-second
 compilation cost. This pre-compiles them with dummy data matching the
 server's vocab size and speculative config.
@@ -64,7 +64,7 @@ def spec_decode_rejection_warmup(worker: Worker) -> None:
         (model_dtype, None),
         (torch.float32, None),
     }
-    if worker.use_v2_model_runner:
+    if getattr(worker, "use_v2_model_runner", True):
         runner = cast("GPUModelRunner", worker.model_runner)
         draft_token_dtype = runner.input_buffers.input_ids.dtype
     else:

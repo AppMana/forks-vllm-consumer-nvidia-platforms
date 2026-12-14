@@ -30,7 +30,6 @@ from vllm.model_executor.warmup.jit_warmup import (
 )
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     LaunchSpec,
-    TritonPointerInputVariant,
     TritonWarmupTensor,
     VllmTritonJitKernel,
     triton_scalar_specialization_rep,
@@ -212,7 +211,7 @@ def _fused_qnorm_rope_kv_int8_ds_mla_insert_kernel(
     """Fused per-(token, slot) Q RMSNorm+RoPE / KV RoPE+int8 cache insert.
 
     Slot semantics mirror the csrc fp8_ds_mla writer
-    (``fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert``):
+    (`fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert`):
       slot < num_heads               -> live Q: RMSNorm (no weight) + GPT-J
                                         RoPE on dims [448, 512), write q_out
       num_heads <= slot < padded     -> pad Q: zero-fill q_out
@@ -365,11 +364,11 @@ def fused_qnorm_rope_kv_int8_ds_mla_insert(
     """int8_ds_mla SWA-cache twin of the csrc fp8 writer.
 
     Q side: per-head RMSNorm (no weight) + GPT-J RoPE, returning a
-    ``[N, num_heads_padded, 512]`` bf16 tensor with zero-filled pad heads.
+    `[N, num_heads_padded, 512]` bf16 tensor with zero-filled pad heads.
     KV side: GPT-J RoPE + rowwise int8 quant + paged 528-byte-layout insert.
 
-    With DP padding ``slot_mapping`` can be shorter than ``q``: Q norm/rope
-    runs on every row; KV insert only on the first ``slot_mapping.shape[0]``.
+    With DP padding `slot_mapping` can be shorter than `q`: Q norm/rope
+    runs on every row; KV insert only on the first `slot_mapping.shape[0]`.
     """
     if compress_ratio not in (1, 2) or (compress_ratio != 1 and q.shape[1] != 0):
         raise ValueError("Compressed INT8 insertion requires a KV-only ratio1/2 launch")
@@ -465,7 +464,7 @@ def get_int8_ds_mla_cache_views(
     k_cache: torch.Tensor,
     block_size: int = 64,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return ``(int8_rows, fp32_scales)`` views for an int8_ds_mla cache."""
+    """Return `(int8_rows, fp32_scales)` views for an int8_ds_mla cache."""
     assert k_cache.dtype == torch.uint8, f"K cache must be uint8, got {k_cache.dtype}"
     if k_cache.dim() == 3:
         rows = k_cache
@@ -496,7 +495,7 @@ def _has_int8_ds_mla_cache_layout(k_cache: torch.Tensor, block_size: int) -> boo
 
 
 def _require_int8_ds_mla_cache_layout(k_cache: torch.Tensor, block_size: int) -> None:
-    """Validate the exact packed-cache ABI selected by ``int8_ds_mla``."""
+    """Validate the exact packed-cache ABI selected by `int8_ds_mla`."""
     if _has_int8_ds_mla_cache_layout(k_cache, block_size):
         return
     expected = (
@@ -738,8 +737,8 @@ def _gather_token_bytes(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Gather (fp8_bytes, bf16_bytes, scale_bytes) for N tokens from cache.
 
-    `k_cache` may be 2D ``(num_blocks, block_stride)`` or 3D
-    ``(num_blocks, block_size, head_bytes)`` depending on the caller: the
+    `k_cache` may be 2D `(num_blocks, block_stride)` or 3D
+    `(num_blocks, block_size, head_bytes)` depending on the caller: the
     Triton kernel works on raw byte pointer math either way. We flatten to
     2D so per-row gather works regardless of input rank.
 
@@ -911,8 +910,8 @@ def quantize_and_insert_k_kernel(
 
     One program per token.
 
-    ``use_fnuz=True`` selects FNUZ (``tl.float8e4b8``); default OCP
-    (``tl.float8e4nv``) matches every production caller.
+    `use_fnuz=True` selects FNUZ (`tl.float8e4b8`); default OCP
+    (`tl.float8e4nv`) matches every production caller.
     """
     pid = tl.program_id(0)
 
@@ -1023,8 +1022,8 @@ def quantize_and_insert_k_cache(
       - Each token: 8 bytes (uint8 scales, 7 real + 1 padding)
     - Padded to multiple of 576
 
-    ``use_fnuz=True`` selects FNUZ E4M3 cache encoding and is only valid on
-    platforms whose FP8 format is FNUZ. ``use_fnuz=False`` selects OCP E4M3,
+    `use_fnuz=True` selects FNUZ E4M3 cache encoding and is only valid on
+    platforms whose FP8 format is FNUZ. `use_fnuz=False` selects OCP E4M3,
     which is used by OCP-encoded caches even on gfx942.
     """
     assert k.dim() == 2 and k.shape[1] == 512, (
@@ -1075,7 +1074,7 @@ class DequantizeAndGatherKCacheKernel(
 ):
     NUM_WORKERS = 128
 
-    @dataclass(frozen=True)
+    @dataclass(frozen=True, slots=True)
     class CompileKey:
         max_blocks_per_seq: int
         cache_block_size: int
@@ -1221,7 +1220,7 @@ class DequantizeAndGatherKCacheKernel(
                 bf16_vals = tl.load(bf16_cache_ptr + chunk_offsets)
                 tl.store(output_row_ptr + bf16_output_offset + chunk_offsets, bf16_vals)
 
-    def dispatch(  # type: ignore[override]
+    def dispatch(
         self,
         *,
         max_model_len: int,
@@ -1534,9 +1533,9 @@ def dequantize_and_gather_k_cache(
 ) -> None:
     """Dequantize and gather a paged DSv4 K cache.
 
-    ``use_fnuz`` MUST match the encoder of the specific cache being read:
-    ``False`` for ``compressed_k_cache`` (Triton encoder is OCP everywhere),
-    ``current_platform.is_fp8_fnuz()`` for ``swa_k_cache`` (C++ encoder
+    `use_fnuz` MUST match the encoder of the specific cache being read:
+    `False` for `compressed_k_cache` (Triton encoder is OCP everywhere),
+    `current_platform.is_fp8_fnuz()` for `swa_k_cache` (C++ encoder
     writes FNUZ on gfx942 and OCP on gfx950).
     """
     if cache_dtype == "int8_ds_mla":
@@ -1626,7 +1625,7 @@ class ComputeGlobalTopkIndicesAndLensKernel(
 ):
     TRITON_BLOCK_SIZE = 1024
 
-    @dataclass(frozen=True)
+    @dataclass(frozen=True, slots=True)
     class CompileKey:
         global_topk_indices_stride: int
         topk_indices_stride: int
@@ -1687,7 +1686,7 @@ class ComputeGlobalTopkIndicesAndLensKernel(
         # Zero out length for padding tokens.
         tl.store(topk_lens_ptr + token_idx, tl.where(is_valid_token, count, 0))
 
-    def dispatch(  # type: ignore[override]
+    def dispatch(
         self,
         *,
         topk_width: int,
@@ -1851,36 +1850,35 @@ def combine_topk_swa_indices(
     return combined_indices, combined_lens
 
 
-def _hf_config_int(vllm_config: Any, name: str, default: int) -> int:
-    model_config = getattr(vllm_config, "model_config", None)
-    hf_config = getattr(model_config, "hf_config", None)
-    return int(getattr(hf_config, name, default) or default)
-
-
-def _scheduler_config_int(vllm_config: Any, name: str, default: int) -> int:
-    scheduler_config = getattr(vllm_config, "scheduler_config", None)
-    return int(getattr(scheduler_config, name, default) or default)
-
-
 class CombineTopkSwaIndicesKernel(
     VllmTritonJitKernel["CombineTopkSwaIndicesKernel.CompileKey"]
 ):
     NUM_WORKERS = 256
 
-    @dataclass(frozen=True)
+    @dataclass(frozen=True, slots=True)
     class CompileKey:
         TOP_K: int
         COMPRESS_RATIO: int
         WINDOW_SIZE: int
         IMAGE_WIDTH: int
         PADDED_TOP_K: int
-        input_variant: TritonPointerInputVariant
 
+    # Every access is a scalar load/store (rows start at ptr + token * stride
+    # with an unspecialized stride), so pointer alignment changes no codegen
+    # while chunked prefill slices these at arbitrary offsets.
     @staticmethod
     @triton.jit(
         do_not_specialize=[
+            "combined_indices_ptr",
             "combined_indices_stride",
+            "combined_lens_ptr",
+            "topk_indices_ptr",
             "topk_indices_stride",
+            "query_start_loc_ptr",
+            "seq_lens_ptr",
+            "gather_lens_ptr",
+            "left_visible_ptr",
+            "right_visible_ptr",
             "M",
             "N",
         ]
@@ -1972,39 +1970,35 @@ class CombineTopkSwaIndicesKernel(
             combined_len = topk_len + swa_len
             tl.store(combined_lens_ptr + token_idx, combined_len)
 
-    def dispatch(  # type: ignore[override]
+    def dispatch(
         self,
         *,
         topk_width: int,
-        topk_indices: bool,
-        query_start_loc: bool,
-        seq_lens: bool,
-        gather_lens: bool,
+        topk_indices: bool = True,
+        query_start_loc: bool = True,
+        seq_lens: bool = True,
+        gather_lens: bool = True,
         topk: int,
         compress_ratio: int,
         WINDOW_SIZE: int,
         image_width: int = 0,
     ) -> CompileKey:
         padded_topk = next_power_of_2(topk_width)
-        input_variant = TritonPointerInputVariant.from_alignment(
-            topk_indices=topk_indices,
-            query_start_loc=query_start_loc,
-            seq_lens=seq_lens,
-            gather_lens=gather_lens,
-        )
         return self.CompileKey(
             TOP_K=topk,
             COMPRESS_RATIO=compress_ratio,
             WINDOW_SIZE=WINDOW_SIZE,
             IMAGE_WIDTH=image_width,
             PADDED_TOP_K=padded_topk,
-            input_variant=input_variant,
         )
 
     def get_warmup_keys(self, vllm_config: Any) -> list[CompileKey]:
         if _scheduler_config_int(vllm_config, "max_num_batched_tokens", 0) <= 0:
             return []
 
+        hf_config = getattr(
+            getattr(vllm_config, "model_config", None), "hf_config", None
+        )
         window_size = _hf_config_int(vllm_config, "sliding_window", 128)
         layer_inputs = _dsv4_combine_topk_swa_warmup_inputs(vllm_config)
         topk_widths = tuple(
@@ -2012,8 +2006,8 @@ class CombineTopkSwaIndicesKernel(
             for row in layer_inputs.rows  # type: ignore[index]
         )
         image_width = (
-            _hf_config_int(vllm_config, "vision_max_n_token", 0)
-            if _hf_config_int(vllm_config, "vision_n_layers", 0) > 0
+            getattr(hf_config, "vision_max_n_token", 0)
+            if getattr(hf_config, "vision_n_layers", 0) > 0
             else 0
         )
         # Warm both the plain-window variant (batches without image spans)
@@ -2028,17 +2022,16 @@ class CombineTopkSwaIndicesKernel(
 
     def warmup_inputs(self, compile_key: CompileKey) -> dict[str, Any]:
         int32_ptr = TritonWarmupTensor(torch.int32)
-        variant = compile_key.input_variant
         has_image = compile_key.IMAGE_WIDTH > 0
         return dict(
             combined_indices=int32_ptr,
             combined_lens=int32_ptr,
-            topk_indices=variant.pointer(
-                "topk_indices", torch.int32, shape=(1, compile_key.PADDED_TOP_K)
+            topk_indices=TritonWarmupTensor(
+                torch.int32, shape=(1, compile_key.PADDED_TOP_K)
             ),
-            query_start_loc=variant.pointer("query_start_loc", torch.int32),
-            seq_lens=variant.pointer("seq_lens", torch.int32),
-            gather_lens=variant.pointer("gather_lens", torch.int32),
+            query_start_loc=int32_ptr,
+            seq_lens=int32_ptr,
+            gather_lens=int32_ptr,
             M=1,
             N=1,
             TOP_K=compile_key.TOP_K,
@@ -2100,16 +2093,16 @@ def _combine_topk_swa_pointer_inputs(topk_widths: tuple[int, ...]) -> Any:
     Torch allocations are far more than 16-byte aligned, so each argument's
     alignment class is decided purely by its slice offset in bytes:
 
-    * ``seq_lens`` and ``gather_lens`` are both 1-D int32 sliced by the *same*
-      ``chunk_start``, so their alignment classes are always equal. The pairing
+    * `seq_lens` and `gather_lens` are both 1-D int32 sliced by the *same*
+      `chunk_start`, so their alignment classes are always equal. The pairing
       (seq_lens unaligned, gather_lens aligned) that used to be enumerated here
       is unreachable, and warming it spends a compile on a variant no request
       can ever hit.
-    * ``query_start_loc`` is offset by ``num_decodes + chunk_start`` instead, so
+    * `query_start_loc` is offset by `num_decodes + chunk_start` instead, so
       it varies independently of the other two.
-    * ``topk_indices`` is a row slice of an ``[num_tokens, topk_width]`` int32
-      buffer, so it is aligned iff ``query_start * topk_width * 4`` is a
-      multiple of 16. When every live width satisfies ``topk_width % 4 == 0``
+    * `topk_indices` is a row slice of an `[num_tokens, topk_width]` int32
+      buffer, so it is aligned iff `query_start * topk_width * 4` is a
+      multiple of 16. When every live width satisfies `topk_width % 4 == 0`
       -- true for every real DSv4 width, since index_topk is a power of two and
       the C128A width is a multiple of _C128A_TOPK_ALIGNMENT -- it is aligned
       unconditionally and the unaligned variant is likewise unreachable. A
@@ -2134,15 +2127,26 @@ def _combine_topk_swa_pointer_inputs(topk_widths: tuple[int, ...]) -> Any:
     )
 
 
+def _hf_config_int(vllm_config: Any, name: str, default: int) -> int:
+    model_config = getattr(vllm_config, "model_config", None)
+    hf_config = getattr(model_config, "hf_config", None)
+    return int(getattr(hf_config, name, default) or default)
+
+
+def _scheduler_config_int(vllm_config: Any, name: str, default: int) -> int:
+    scheduler_config = getattr(vllm_config, "scheduler_config", None)
+    return int(getattr(scheduler_config, name, default) or default)
+
+
 def _dsv4_combine_topk_swa_warmup_inputs(vllm_config: Any) -> Any:
     """One warmup row per DeepSeek-V4 layer type this checkpoint actually has.
 
-    Mirrors the live branch in ``DeepseekV4FlashMLAImpl._forward_prefill``:
-    SWA-only layers pin ``TOP_K=0`` but still pass the full-width
-    ``topk_indices_buffer``; C4A layers pass that same buffer and derive
-    ``top_k`` from its width; every other ratio reads an adaptive-width view of
+    Mirrors the live branch in `DeepseekV4FlashMLAImpl._forward_prefill`:
+    SWA-only layers pin `TOP_K=0` but still pass the full-width
+    `topk_indices_buffer`; C4A layers pass that same buffer and derive
+    `top_k` from its width; every other ratio reads an adaptive-width view of
     the C128A prefill buffer. Enumerating every width reachable up to
-    ``max_model_len`` keeps first use of each prefill shape out of live traffic.
+    `max_model_len` keeps first use of each prefill shape out of live traffic.
     """
     index_topk = _hf_config_int(vllm_config, "index_topk", 2048)
     model_config = getattr(vllm_config, "model_config", None)
@@ -2183,10 +2187,10 @@ def _dsv4_combine_topk_swa_warmup_inputs(vllm_config: Any) -> Any:
 def _dsv4_compress_ratios(vllm_config: Any) -> tuple[int, ...]:
     """Per-layer compress ratios, normalized the way the model normalizes them.
 
-    ``models/deepseek_v4/attention.py`` builds each layer's ratio as
-    ``max(1, config.compress_ratios[layer_id])``, and both
-    ``sparse_swa._layer_type_for`` and ``flashmla``'s ``swa_only`` test treat
-    ``<= 1`` as SWA-only -- so a checkpoint may legitimately store 0 for its
+    `models/deepseek_v4/attention.py` builds each layer's ratio as
+    `max(1, config.compress_ratios[layer_id])`, and both
+    `sparse_swa._layer_type_for` and `flashmla`'s `swa_only` test treat
+    `<= 1` as SWA-only -- so a checkpoint may legitimately store 0 for its
     SWA-only layers. Applying the same clamp here keeps warmup from enumerating
     a COMPRESS_RATIO the live path never produces while missing the one it does.
     """
@@ -2225,18 +2229,18 @@ def build_flashinfer_mixed_sparse_indices(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Build the FlashInfer DSV4 sparse-index matrix for decode-first batches.
 
-    Produces ``sparse_indices`` of shape ``[num_tokens, swa_total_width +
-    padded_topk]`` (the first ``swa_total_width`` columns are SWA slot ids, the
-    rest are compressed/top-k slot ids) and ``sparse_topk_lens`` (active length
+    Produces `sparse_indices` of shape `[num_tokens, swa_total_width +
+    padded_topk]` (the first `swa_total_width` columns are SWA slot ids, the
+    rest are compressed/top-k slot ids) and `sparse_topk_lens` (active length
     per token). Decode tokens read precomputed SWA/compressed indices; prefill
     tokens derive their SWA window from the position and translate local
     compressed indices to global slots via the block tables.
 
-    ``num_rows`` (>= ``num_tokens``) sizes both outputs for a kernel call that
-    spans a CUDA-graph-padded batch; the rows past ``num_tokens`` stay unset.
+    `num_rows` (>= `num_tokens`) sizes both outputs for a kernel call that
+    spans a CUDA-graph-padded batch; the rows past `num_tokens` stay unset.
 
-    When ``prefill_left_visible``/``prefill_right_visible`` are given (vision
-    variant), the SWA column region widens by ``max_image_tokens`` and prefill
+    When `prefill_left_visible`/`prefill_right_visible` are given (vision
+    variant), the SWA column region widens by `max_image_tokens` and prefill
     tokens inside an image span get a bidirectionally widened window; decode
     rows are padded with -1 across the extra columns.
     """
@@ -2360,7 +2364,7 @@ def build_flashinfer_mixed_sparse_indices(
 
 
 @triton.jit
-def _remap_flashinfer_index(values, block_size, block_span):
+def remap_flashinfer_index(values, block_size, block_span):
     # FlashInfer's DSv4 kernel indexes sparse KV by physical token stride, so
     # packed pages (#44577) need block*block_size+off -> block*block_span+off.
     # The launcher declares these indices with sparse_indices_are_storage_offsets=True.
@@ -2374,7 +2378,7 @@ def _remap_flashinfer_index(values, block_size, block_span):
 class BuildFlashinferMixedSparseIndicesKernel(
     VllmTritonJitKernel["BuildFlashinferMixedSparseIndicesKernel.CompileKey"]
 ):
-    @dataclass(frozen=True)
+    @dataclass(frozen=True, slots=True)
     class CompileKey:
         window_size: int
         swa_index_width: int
@@ -2513,7 +2517,7 @@ class BuildFlashinferMixedSparseIndicesKernel(
                     mask=src_mask,
                     other=-1,
                 )
-                values = _remap_flashinfer_index(values, swa_block_size, swa_block_span)
+                values = remap_flashinfer_index(values, swa_block_size, swa_block_span)
                 tl.store(
                     sparse_indices_ptr + token_idx * sparse_indices_stride + offset,
                     values,
@@ -2549,7 +2553,7 @@ class BuildFlashinferMixedSparseIndicesKernel(
                     compressed_len += tl.sum(
                         (is_valid & token_valid).to(tl.int32), axis=0
                     )
-                values = _remap_flashinfer_index(
+                values = remap_flashinfer_index(
                     values, compressed_block_size, compressed_block_span
                 )
                 tl.store(
@@ -2626,7 +2630,7 @@ class BuildFlashinferMixedSparseIndicesKernel(
             block_offsets = pos_offset % swa_block_size
             slot_ids = block_numbers * swa_block_size + block_offsets
             slot_ids = tl.where(offset < swa_len, slot_ids, -1)
-            slot_ids = _remap_flashinfer_index(slot_ids, swa_block_size, swa_block_span)
+            slot_ids = remap_flashinfer_index(slot_ids, swa_block_size, swa_block_span)
             tl.store(
                 sparse_indices_ptr + token_idx * sparse_indices_stride + offset,
                 slot_ids,
@@ -2653,7 +2657,7 @@ class BuildFlashinferMixedSparseIndicesKernel(
             block_offsets = local_idx % compressed_block_size
             slot_ids = block_numbers * compressed_block_size + block_offsets
             slot_ids = tl.where((offset < topk_len) & is_valid, slot_ids, -1)
-            slot_ids = _remap_flashinfer_index(
+            slot_ids = remap_flashinfer_index(
                 slot_ids, compressed_block_size, compressed_block_span
             )
             tl.store(
@@ -2667,7 +2671,7 @@ class BuildFlashinferMixedSparseIndicesKernel(
 
         tl.store(sparse_topk_lens_ptr + token_idx, SWA_TOTAL_WIDTH + topk_len)
 
-    def dispatch(  # type: ignore[override]
+    def dispatch(
         self,
         *,
         swa_index_width: int,
