@@ -1010,7 +1010,7 @@ class VllmConfig:
         else:
             enabled = False
 
-        compilation_config = getattr(self, "compilation_config", None)
+        compilation_config = self.__dict__.get("compilation_config")
         if compilation_config is not None:
             compilation_config.use_breakable_cudagraph = enabled
         # Deliberately does not force CompilationMode.NONE. Breakable CUDA

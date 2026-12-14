@@ -15,7 +15,6 @@ linear math for the smaller INT8 blocks until a W8A16 linear kernel is wired in.
 
 from __future__ import annotations
 
-import os
 from typing import Any, Protocol
 
 import torch
@@ -791,7 +790,7 @@ class Dsv4IntConfig(QuantizationConfig):
             return self.expert_input_dtype
         if self.expert_input_dtype is not None:
             return self.expert_input_dtype
-        raw_env = os.environ.get("VLLM_MARLIN_INPUT_DTYPE")
+        raw_env = envs.VLLM_MARLIN_INPUT_DTYPE
         if raw_env is None:
             return None
         lowered = raw_env.strip().lower()

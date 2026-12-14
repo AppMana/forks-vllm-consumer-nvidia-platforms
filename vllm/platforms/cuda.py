@@ -802,7 +802,12 @@ class CudaPlatformBase(Platform):
 
     @classmethod
     def is_arch_support_pdl(cls) -> bool:
-        return cls.has_device_capability(90)
+        try:
+            device = torch.accelerator.current_device_index()
+            major, _ = torch.cuda.get_device_capability(device)
+        except Exception:
+            return False
+        return major >= 9
 
     @classmethod
     def get_accelerator_view_from_cpu_tensor(
