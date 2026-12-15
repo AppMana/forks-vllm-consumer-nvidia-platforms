@@ -63,6 +63,7 @@ class DeepseekV4GroupedWoAWithLoRA(ColumnParallelLinearWithLoRA):
         o_lora_rank: int,
         einsum_recipe: tuple[int, int, int],
         tma_aligned_scales: bool,
+        is_neox_style: bool = False,
     ) -> torch.Tensor:
         assert not isinstance(o, QuantizedActivation), "adapter needs BF16 input"
         base = cast("DeepseekV4GroupedWoA", self.base_layer)
@@ -77,6 +78,7 @@ class DeepseekV4GroupedWoAWithLoRA(ColumnParallelLinearWithLoRA):
             o_lora_rank=o_lora_rank,
             einsum_recipe=einsum_recipe,
             tma_aligned_scales=tma_aligned_scales,
+            is_neox_style=is_neox_style,
         )
         x = base.grouped_input(
             o,

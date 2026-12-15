@@ -62,6 +62,7 @@ class DeepseekV4GroupedWoA(ColumnParallelLinear):
         o_lora_rank: int,
         einsum_recipe: tuple[int, int, int],
         tma_aligned_scales: bool,
+        is_neox_style: bool = False,
     ) -> torch.Tensor:
         """Inverse RoPE plus grouped GEMM: `[num_tokens, n_groups, o_lora_rank]`."""
         # NVIDIA-only; the shared attention layer must not import nvidia/ops.
@@ -80,5 +81,6 @@ class DeepseekV4GroupedWoA(ColumnParallelLinear):
             o_lora_rank=o_lora_rank,
             einsum_recipe=einsum_recipe,
             tma_aligned_scales=tma_aligned_scales,
+            is_neox_style=is_neox_style,
         )
         return z.view(z.shape[0], n_groups, o_lora_rank)

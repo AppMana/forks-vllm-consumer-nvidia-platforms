@@ -30,6 +30,7 @@ def spec_decode_rejection_warmup(worker: Worker) -> None:
     if spec_config is None:
         return
 
+    from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
     from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
         rejection_sample,
     )
@@ -78,15 +79,27 @@ def spec_decode_rejection_warmup(worker: Worker) -> None:
         [(str(t), str(d)) for t, d in warmup_dtype_pairs],
         use_block_verification,
     )
+    speculator_cache = getattr(
+        getattr(worker.model_runner, "speculator", None), "draft_logits", None
+    )
+    sharded = bool(
+        speculator_cache is not None and speculator_cache.row_mapping is not None
+    )
     for tgt_dtype, draft_dtype in warmup_dtype_pairs:
         target_logits = torch.zeros(
             (num_logits, vocab_size), dtype=tgt_dtype, device=device
         )
-        draft_logits = (
+        draft_logits_cache = (
             None
             if draft_dtype is None
-            else torch.zeros(
-                (num_reqs, num_spec, vocab_size), dtype=draft_dtype, device=device
+            else DraftLogitsCache(
+                num_reqs,
+                num_spec,
+                vocab_size,
+                dtype=draft_dtype,
+                fill=0.0,
+                device=device,
+                sharded=sharded,
             )
         )
         synthetic_rates = (
@@ -97,7 +110,7 @@ def spec_decode_rejection_warmup(worker: Worker) -> None:
         try:
             rejection_sample(
                 target_logits=target_logits,
-                draft_logits=draft_logits,
+                draft_logits_cache=draft_logits_cache,
                 draft_sampled=torch.zeros(
                     num_logits, dtype=draft_token_dtype, device=device
                 ),

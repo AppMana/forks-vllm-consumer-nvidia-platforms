@@ -930,14 +930,17 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
 
     def _cache_aux_pp_layout(self) -> None:
         # This model relays aux boundaries itself, inside forward, as
-        # ``aux_hidden_{j}`` entries of the MHC-stream intermediate tensors
+        # `aux_hidden_{j}` entries of the MHC-stream intermediate tensors
         # (see make_empty_intermediate_tensors). Keep the generic runner-side
-        # relay (EagleModelMixin slot keys, PPHandler.relay_aux_hidden_states,
-        # reserve_aux_intermediate_tensor_slots) at zero slots so it neither
+        # relay (EagleModelMixin.aux_hidden_state_slot_keys,
+        # PPHandler.relay_aux_hidden_states) at zero slots so it neither
         # allocates receive tensors nobody sends nor looks up keys that do not
         # exist.
         self._aux_slot_base_cached = 0
-        self._aux_upstream_total_cached = 0
+        self._aux_first_local_layer = 0
+
+    def aux_hidden_state_slot_keys(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        return (), ()
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()

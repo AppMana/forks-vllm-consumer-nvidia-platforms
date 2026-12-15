@@ -1271,6 +1271,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         # allocator cache is counted as graph memory below.
                         torch.accelerator.empty_cache()
                     self.kv_connector.reset_capture_state()
+                    if self.kv_block_zeroer is not None:
+                        self.kv_block_zeroer.zero_block_ids([0])
 
             # Warmup activations stay cached on the capture streams, which
             # nothing allocates from after capture; release them.

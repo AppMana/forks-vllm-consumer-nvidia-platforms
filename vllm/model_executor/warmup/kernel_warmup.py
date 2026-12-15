@@ -541,56 +541,67 @@ def _deepseek_v4_marlin_moe_warmup(worker: "Worker") -> None:
     if not _is_deepseek_v4_worker(worker):
         return
 
+    from vllm.forward_context import set_forward_context
     from vllm.model_executor.layers.quantization.dsv4_int import Dsv4Int4MoEMethod
 
-    model = worker.get_model()
+    models = [
+        m for m in (worker.get_model(), worker.get_draft_model()) if m is not None
+    ]
     max_tokens = max(1, int(worker.scheduler_config.max_num_batched_tokens))
     token_sizes = sorted({1, min(16, max_tokens), max_tokens})
     warmed: set[tuple[int, int, int, torch.dtype]] = set()
 
-    for module in model.modules():
-        quant_method = getattr(module, "quant_method", None)
-        if not isinstance(quant_method, Dsv4Int4MoEMethod):
-            continue
-        if not all(
-            hasattr(module, attr)
-            for attr in (
-                "w13_weight",
-                "w2_weight",
-                "w13_weight_scale",
-                "w2_weight_scale",
-            )
-        ):
-            continue
+    with set_forward_context(None, worker.vllm_config):
+        for model in models:
+            for module in model.modules():
+                quant_method = getattr(module, "quant_method", None)
+                if not isinstance(quant_method, Dsv4Int4MoEMethod):
+                    continue
+                if not all(
+                    hasattr(module, attr)
+                    for attr in (
+                        "w13_weight",
+                        "w2_weight",
+                        "w13_weight_scale",
+                        "w2_weight_scale",
+                    )
+                ):
+                    continue
 
-        hidden_size = int(getattr(module, "hidden_size", quant_method.hidden_size))
-        intermediate_size = int(
-            getattr(
-                module,
-                "intermediate_size_per_partition",
-                quant_method.intermediate_size,
-            )
-        )
-        top_k = max(1, int(getattr(module, "top_k", 1)))
-        input_dtype = quant_method.input_dtype or torch.bfloat16
-        key = (hidden_size, intermediate_size, top_k, input_dtype)
-        if key in warmed:
-            continue
-        warmed.add(key)
+                hidden_size = int(
+                    getattr(module, "hidden_size", quant_method.hidden_size)
+                )
+                intermediate_size = int(
+                    getattr(
+                        module,
+                        "intermediate_size_per_partition",
+                        quant_method.intermediate_size,
+                    )
+                )
+                top_k = max(1, int(getattr(module, "top_k", 1)))
+                input_dtype = quant_method.input_dtype or torch.bfloat16
+                key = (hidden_size, intermediate_size, top_k, input_dtype)
+                if key in warmed:
+                    continue
+                warmed.add(key)
 
-        device = module.w13_weight.device
-        dtype = getattr(module, "params_dtype", torch.bfloat16)
-        expert_ids = _deepseek_v4_marlin_warmup_expert_ids(module, top_k, device)
-        topk_weights = torch.full(
-            (1, top_k), 1.0 / top_k, dtype=torch.float32, device=device
-        )
+                device = module.w13_weight.device
+                dtype = getattr(module, "params_dtype", torch.bfloat16)
+                expert_ids = _deepseek_v4_marlin_warmup_expert_ids(
+                    module, top_k, device
+                )
+                topk_weights = torch.full(
+                    (1, top_k), 1.0 / top_k, dtype=torch.float32, device=device
+                )
 
-        for num_tokens in token_sizes:
-            x = torch.zeros((num_tokens, hidden_size), dtype=dtype, device=device)
-            topk_ids = expert_ids.expand(num_tokens, top_k).contiguous()
-            weights = topk_weights.expand(num_tokens, top_k).contiguous()
-            quant_method.apply(module, x, weights, topk_ids)
-            torch.accelerator.synchronize(device)
+                for num_tokens in token_sizes:
+                    x = torch.zeros(
+                        (num_tokens, hidden_size), dtype=dtype, device=device
+                    )
+                    topk_ids = expert_ids.expand(num_tokens, top_k).contiguous()
+                    weights = topk_weights.expand(num_tokens, top_k).contiguous()
+                    quant_method.apply(module, x, weights, topk_ids)
+                    torch.accelerator.synchronize(device)
 
     if warmed:
         logger.info(

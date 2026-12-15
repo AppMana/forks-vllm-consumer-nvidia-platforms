@@ -24,8 +24,8 @@ class DeepseekV4ModelState(DefaultModelState):
 
     The C4 compressor and indexer-compressor rings are not prefix cached, and
     the first C4 group after a hit also compresses the group before it. The
-    scheduler therefore recomputes the hit's last ``prefix_replay_tokens``
-    tokens (``NewRequestData.replay_start``); here their slots in the
+    scheduler therefore recomputes the hit's last `prefix_replay_tokens`
+    tokens (`NewRequestData.replay_start`); here their slots in the
     prefix-cacheable groups are padded, so the cached sliding-window and
     compressed KV stay as they are while the rings are refilled. Attention
     still reads the full cached context: unlike DeepSeek V4.1 bounded replay,
@@ -67,11 +67,11 @@ class DeepseekV4ModelState(DefaultModelState):
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
     ) -> dict[str, Any]:
         if self._replay is None:
-            specs = [group.kv_cache_spec for group in kv_cache_config.kv_cache_groups]
+            groups = kv_cache_config.kv_cache_groups
             self._replay = (
-                max((spec.prefix_replay_tokens for spec in specs), default=0),
+                max((group.prefix_replay_tokens for group in groups), default=0),
                 torch.tensor(
-                    [i for i, spec in enumerate(specs) if spec.prefix_cacheable],
+                    [i for i, group in enumerate(groups) if group.prefix_cacheable],
                     dtype=torch.int32,
                     device=self.device,
                 ),
