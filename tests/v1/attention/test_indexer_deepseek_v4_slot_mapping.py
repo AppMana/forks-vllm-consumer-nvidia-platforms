@@ -403,6 +403,35 @@ def test_indexer_preserves_deepseek_v41_mla_block_size():
     )
 
 
+def test_sm120_indexer_matches_flashinfer_64_and_native_int8_128(monkeypatch):
+    """On SM12x, FlashInfer sparse MLA selects 64 while native INT8 MLA selects 128."""
+    from vllm.models.deepseek_v41.nvidia.flashinfer_sparse import (
+        DeepseekV4FlashInferMLASparseBackend,
+    )
+    from vllm.models.deepseek_v41.nvidia.int8_attention import DeepseekV41Int8Backend
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr(
+        current_platform,
+        "is_device_capability_family",
+        lambda cap, device_id=0: cap == 120,
+    )
+    assert (
+        select_common_block_size(
+            64,
+            [DeepseekV4FlashInferMLASparseBackend, DeepseekV41IndexerBackend],  # type: ignore[type-abstract]
+        )
+        == 64
+    )
+    assert (
+        select_common_block_size(
+            128,
+            [DeepseekV41Int8Backend, DeepseekV41IndexerBackend],  # type: ignore[type-abstract]
+        )
+        == 128
+    )
+
+
 def test_indexer_warmup_normalizes_zero_compress_ratios():
     config = SimpleNamespace(
         attention_config=SimpleNamespace(sparse_mla_shard_q=False),

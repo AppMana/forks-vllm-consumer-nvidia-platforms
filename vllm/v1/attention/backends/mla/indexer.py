@@ -356,10 +356,12 @@ class DeepseekV41IndexerBackend(DeepseekV4IndexerBackend):
 
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
-        # SM12x kernels only instantiate 64-token sparse-MLA blocks (128
-        # trips the block_kv assert, #59203).
+        # SM12x FlashInfer sparse-MLA instantiates 64-token blocks (#59203),
+        # while NATIVE_INT8_MLA_SPARSE_DSV41 uses 128-token blocks with the
+        # Triton IMMA paged-MQA scorer; allow both so select_common_block_size
+        # matches whichever MLA backend is active without splitting BLHNC pages.
         if current_platform.is_device_capability_family(120):
-            return [64]
+            return [64, 128]
         return [64 if current_platform.is_device_capability_family(90) else 128]
 
 
