@@ -971,10 +971,13 @@ RUN apt-get update -y \
     && python3 --version && python3 -m pip --version
 
 # Install CUDA development tools for runtime JIT compilation
-# (FlashInfer, DeepGEMM, EP kernels all require compilation at runtime)
+# (FlashInfer, DeepGEMM, EP kernels all require compilation at runtime).
+# --no-upgrade keeps preinstalled held CUDA packages in -devel- base images
+# (e.g. libcublas-13-2 / libcublas-dev-13-2) instead of failing when NVIDIA's
+# apt repo publishes a newer libcublas-dev than the held runtime library.
 RUN CUDA_VERSION_DASH=$(echo $CUDA_VERSION | cut -d. -f1,2 | tr '.' '-') && \
     apt-get update -y && \
-    apt-get install -y --no-install-recommends --allow-change-held-packages \
+    apt-get install -y --no-install-recommends --no-upgrade --allow-change-held-packages \
         cuda-nvcc-${CUDA_VERSION_DASH} \
         cuda-cudart-${CUDA_VERSION_DASH} \
         cuda-nvrtc-${CUDA_VERSION_DASH} \
@@ -1579,15 +1582,23 @@ RUN --mount=type=cache,target=/opt/uv/cache \
         uv pip install --system -c /tmp/kv-constraints.txt -r "${KV_REQUIREMENTS}" \
             --override /tmp/vllm-requirements/kv_connectors.overrides \
             ${UV_OVERRIDE:+--override "${UV_OVERRIDE}"} --no-build || ( \
-            # if the above fails, install from source
-            apt-get update -y && \
-            apt-get install -y --no-install-recommends --allow-change-held-packages ${BUILD_PKGS} && \
+            # if the above fails, install missing build -dev packages only (do not
+            # upgrade or purge CUDA -dev packages already shipped by a -devel- base)
+            MISSING_PKGS=""; \
+            for pkg in ${BUILD_PKGS}; do \
+                dpkg -s "${pkg}" >/dev/null 2>&1 || MISSING_PKGS="${MISSING_PKGS} ${pkg}"; \
+            done; \
+            if [ -n "${MISSING_PKGS}" ]; then \
+                apt-get update -y && \
+                apt-get install -y --no-install-recommends --no-upgrade --allow-change-held-packages ${MISSING_PKGS}; \
+            fi && \
             uv pip install --system -c /tmp/kv-constraints.txt -r "${KV_REQUIREMENTS}" \
                 --override /tmp/vllm-requirements/kv_connectors.overrides \
                 ${UV_OVERRIDE:+--override "${UV_OVERRIDE}"} --no-build-isolation && \
-            apt-get purge -y --allow-change-held-packages ${BUILD_PKGS} && \
-            # clean up -dev packages, keep runtime libraries
-            rm -rf /var/lib/apt/lists/* \
+            if [ -n "${MISSING_PKGS}" ]; then \
+                apt-get purge -y --allow-change-held-packages ${MISSING_PKGS} && \
+                rm -rf /var/lib/apt/lists/*; \
+            fi \
         ); \
         # lmcache's PyPI metadata drags OpenTelemetry below observability.txt; re-pin it.
         uv pip install --system -r /tmp/otel-pins.txt \
