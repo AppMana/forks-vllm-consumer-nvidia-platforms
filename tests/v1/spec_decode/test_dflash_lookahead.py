@@ -236,12 +236,14 @@ def test_dflash_context_update_only_drafts_when_requested(
     generate_draft: bool,
 ) -> None:
     speculator = object.__new__(DFlashSpeculator)
-    speculator.vllm_config = SimpleNamespace(parallel_config=ParallelConfig())
+    speculator.vllm_config = SimpleNamespace(
+        parallel_config=ParallelConfig(),
+        model_config=SimpleNamespace(max_model_len=8192),
+    )
     speculator.context_kv_only = False
     speculator.pcp_manager = None
     speculator.num_query_per_req = 5
     speculator.num_speculative_steps = 5
-    speculator.max_model_len = 8192
     speculator.max_num_reqs = 1
     speculator.max_num_tokens = 1024
     speculator.parallel_drafting_token_id = 1

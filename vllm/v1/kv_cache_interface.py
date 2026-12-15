@@ -34,7 +34,11 @@ if TYPE_CHECKING:
 
 # ds_mla layouts pack NoPE + RoPE + scales into one opaque per-token blob,
 # so the page size is not derivable from head_size.
-DS_MLA_STATE_CONTENT_BYTES = {"fp8_ds_mla": 656, "nvfp4_ds_mla": 352}
+DS_MLA_STATE_CONTENT_BYTES = {
+    "fp8_ds_mla": 656,
+    "nvfp4_ds_mla": 352,
+    "int8_ds_mla": 528,
+}
 
 
 # ---------------------------------------------------------------------------
@@ -73,6 +77,7 @@ class KVQuantMode(IntEnum):
     # False). Registered handlers return this when they own kernel selection
     # rather than reusing an upstream kernel path. See KVCacheDTypeHandler.
     CUSTOM = 15
+    INT8_DS_MLA = 16  # opaque-bytes INT8 DS-MLA layouts (Ampere / Consumer)
 
     @property
     def is_per_token_head(self) -> bool:
@@ -131,6 +136,8 @@ def get_kv_quant_mode(kv_cache_dtype: str) -> KVQuantMode:
         # Page size is keyed on cache_dtype_str in the MLA specs, not
         # nvfp4_kv_cache_full_dim.
         return KVQuantMode.NVFP4_DS_MLA
+    if kv_cache_dtype == "int8_ds_mla":
+        return KVQuantMode.INT8_DS_MLA
     if kv_cache_dtype.startswith("nvfp4"):
         return KVQuantMode.NVFP4
     if isinstance(kv_cache_dtype, str) and kv_cache_dtype.startswith("turboquant_"):
@@ -1118,3 +1125,24 @@ class KVCacheConfig:
                 if isinstance(spec, AttentionSpec)
             )
         return len(kv_cache_precisions) > 1
+
+
+def get_kv_cache_spec_kind(  # unref: ignore[unused-function]
+    kv_cache_spec: KVCacheSpec,
+) -> KVCacheSpecKind:
+    """Backward-compatible spec-kind lookup for external KV connectors."""
+    inner = getattr(kv_cache_spec, "kv_cache_specs", None)
+    if isinstance(inner, Mapping) and inner:
+        inner_kinds = {get_kv_cache_spec_kind(spec) for spec in inner.values()}
+        if len(inner_kinds) == 1:
+            return next(iter(inner_kinds))
+        if all(isinstance(spec, AttentionSpec) for spec in inner.values()):
+            return KVCacheSpecKind.FULL_ATTENTION
+        return KVCacheSpecKind.UNKNOWN
+    if isinstance(kv_cache_spec, MLAAttentionSpec):
+        return KVCacheSpecKind.MLA_ATTENTION
+    if isinstance(kv_cache_spec, AttentionSpec):
+        return KVCacheSpecKind.FULL_ATTENTION
+    if isinstance(kv_cache_spec, MambaSpec):
+        return KVCacheSpecKind.MAMBA
+    return KVCacheSpecKind.UNKNOWN

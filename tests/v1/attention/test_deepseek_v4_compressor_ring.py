@@ -190,6 +190,7 @@ def test_c128_model_registers_ring_metadata_warmup_only_on_cuda(
             is_cuda=lambda: is_cuda,
             is_rocm=lambda: is_rocm,
             is_xpu=lambda: False,
+            is_cpu=lambda: False,
             is_device_capability_family=lambda family: family == 80,
         ),
     )
@@ -207,6 +208,12 @@ def test_c128_model_registers_ring_metadata_warmup_only_on_cuda(
     monkeypatch.setattr(
         compressor,
         "MergedColumnParallelLinear",
+        lambda *args, **kwargs: torch.nn.Identity(),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        compressor,
+        "DeepseekV4CompressorKVScoreLinear",
         lambda *args, **kwargs: torch.nn.Identity(),
     )
     monkeypatch.setattr(

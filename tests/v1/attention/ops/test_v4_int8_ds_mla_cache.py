@@ -18,7 +18,7 @@ from vllm.models.deepseek_v4.common.ops.cache_utils import (
 from vllm.models.deepseek_v4.common.ops.fused_compress_quant_cache import (
     compress_norm_rope_store_triton,
 )
-from vllm.v1.kv_cache_interface import MLAAttentionSpec, SlidingWindowMLASpec
+from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 
 def _device() -> torch.device:
@@ -69,12 +69,12 @@ def test_int8_ds_mla_cache_shapes_and_page_sizes() -> None:
     assert main_spec.real_page_size_bytes == 64 * 528
     assert main_spec.page_size_bytes == 64 * 528
 
-    swa_spec = SlidingWindowMLASpec(
+    swa_spec = MLAAttentionSpec(
         block_size=64,
         num_kv_heads=1,
         head_size=512,
         dtype=torch.uint8,
-        sliding_window=128,
+        tokens_per_state=1,
         state_content_bytes=528,
         cache_dtype_str="int8_ds_mla",
         alignment=528,

@@ -5,24 +5,27 @@ import pytest
 import torch
 
 from vllm.v1.core.kv_cache_planning import _promote_local_kv_cache_specs
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
     KVQuantMode,
     MLAAttentionSpec,
-    SlidingWindowMLASpec,
 )
 
 
 def _packed_dsv4_swa_spec(
     cache_dtype: str,
-) -> SlidingWindowMLASpec:
+) -> MLAAttentionSpec:
     is_fp8 = cache_dtype == "fp8_ds_mla"
-    return SlidingWindowMLASpec(
+    return MLAAttentionSpec(
         block_size=64,
         num_kv_heads=1,
+        max_tp_shards=1,
         head_size=512,
         dtype=torch.uint8,
         kv_quant_mode=(KVQuantMode.FP8_PER_TENSOR if is_fp8 else KVQuantMode.NONE),
-        sliding_window=128,
         cache_dtype_str=cache_dtype,
         state_content_bytes=584 if is_fp8 else 528,
         alignment=576 if is_fp8 else 528,
@@ -38,18 +41,16 @@ def _packed_dsv4_swa_spec(
         ("int8_ds_mla", KVQuantMode.NONE, 528),
     ],
 )
-def test_dsv4_packed_swa_merge_preserves_quantized_shape_selection(
+def test_dsv4_packed_swa_spec_preserves_quantized_shape_selection(
     cache_dtype: str,
     quant_mode: KVQuantMode,
     bytes_per_token: int,
 ):
     spec = _packed_dsv4_swa_spec(cache_dtype)
 
-    merged = SlidingWindowMLASpec.merge([spec])
-
-    assert merged.kv_quant_mode == quant_mode
-    assert merged.cache_dtype_str == cache_dtype
-    assert merged.real_page_size_bytes == 64 * bytes_per_token
+    assert spec.kv_quant_mode == quant_mode
+    assert spec.cache_dtype_str == cache_dtype
+    assert spec.real_page_size_bytes == 64 * bytes_per_token
 
 
 @pytest.mark.parametrize(
@@ -69,6 +70,7 @@ def test_dsv4_packed_swa_promotion_preserves_quantized_shape_selection(
     full = MLAAttentionSpec(
         block_size=256,
         num_kv_heads=1,
+        max_tp_shards=1,
         head_size=512,
         dtype=torch.uint8,
         kv_quant_mode=quant_mode,
@@ -79,7 +81,12 @@ def test_dsv4_packed_swa_promotion_preserves_quantized_shape_selection(
         model_version="deepseek_v4",
     )
 
-    promoted = _promote_local_kv_cache_specs({"swa": swa, "full": full})["swa"]
+    promoted = _promote_local_kv_cache_specs(
+        {
+            "swa": SlidingWindowManager.layer_config(swa, sliding_window=128),
+            "full": FullAttentionManager.layer_config(full),
+        }
+    )["swa"].spec
 
     assert isinstance(promoted, MLAAttentionSpec)
     assert promoted.kv_quant_mode == quant_mode

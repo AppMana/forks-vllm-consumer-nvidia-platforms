@@ -129,6 +129,7 @@ def test_attention_builds_zero_ratio_draft_with_unscaled_rope_and_safe_cache_rat
     monkeypatch.setattr(attention_module, "MergedColumnParallelLinear", DummyModule)
     monkeypatch.setattr(attention_module, "ColumnParallelLinear", DummyModule)
     monkeypatch.setattr(attention_module, "RowParallelLinear", DummyModule)
+    monkeypatch.setattr(attention_module, "DeepseekV4GroupedWoA", DummyModule)
     monkeypatch.setattr(attention_module, "RMSNorm", DummyModule)
     monkeypatch.setattr(attention_module, "DeepseekV4SWACache", DummySWACache)
     monkeypatch.setattr(attention_module, "build_deepseek_v4_rope", build_rope)

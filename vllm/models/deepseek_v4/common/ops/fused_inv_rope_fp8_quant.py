@@ -496,7 +496,7 @@ def _fused_inv_rope_fp8_quant_torch(
     heads_per_group: int,
     quant_group_size: int,
     chunks_per_head: int,
-    rope_start: int,
+    nope_dim: int,
     half_rope: int,
     tma_aligned_scales: bool,
     fp8_max: float,
@@ -505,6 +505,7 @@ def _fused_inv_rope_fp8_quant_torch(
     n_groups: int,
     d: int,
     scale_inner: int,
+    quantize: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Pure-torch fallback for sm_8x (no native fp8e4nv cast).
 
@@ -521,8 +522,7 @@ def _fused_inv_rope_fp8_quant_torch(
     """
     head_dim = chunks_per_head * quant_group_size
     rope_dim = half_rope * 2
-    nope_dim = head_dim - rope_dim
-    assert rope_start == nope_dim % quant_group_size
+    assert nope_dim == head_dim - rope_dim
 
     num_heads = o.shape[1]
     assert num_heads == n_groups * heads_per_group
@@ -547,6 +547,12 @@ def _fused_inv_rope_fp8_quant_torch(
     rope_rotated[..., 1::2] = new_odd
     x = torch.cat([nope, rope_rotated], dim=-1)
     # x: (T, num_heads, head_dim) fp32
+    scale_buf_dtype = torch.int32 if tma_aligned_scales else torch.float32
+    if not quantize:
+        out_buf = (
+            x.to(o.dtype).view(num_tokens, n_groups, d).transpose(0, 1).contiguous()
+        )
+        return out_buf, torch.empty(0, dtype=scale_buf_dtype, device=o.device)
 
     # 2. Block-scaled absmax. Group head_dim into chunks_per_head blocks.
     x_g = x.view(
@@ -636,12 +642,13 @@ def _fused_inv_rope_fp8_quant_kernel_impl(
     scale_inner: int,
     quantize: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if quantize and not _supports_fp8e4nv_in_triton():
-        logger.warning_once(
-            "Fused inverse-RoPE + FP8 quant Triton kernel unavailable "
-            "(tl.float8e4nv needs sm_89+); using the slower torch "
-            "implementation."
-        )
+    if not _supports_fp8e4nv_in_triton():
+        if quantize:
+            logger.warning_once(
+                "Fused inverse-RoPE + FP8 quant Triton kernel unavailable "
+                "(tl.float8e4nv needs sm_89+); using the slower torch "
+                "implementation."
+            )
         return _fused_inv_rope_fp8_quant_torch(
             o,
             positions,
@@ -658,6 +665,7 @@ def _fused_inv_rope_fp8_quant_kernel_impl(
             n_groups,
             d,
             scale_inner,
+            quantize=quantize,
         )
     scale_dtype = torch.int32 if tma_aligned_scales else torch.float32
     out_buf = torch.empty(

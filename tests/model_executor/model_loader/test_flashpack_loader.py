@@ -205,8 +205,8 @@ def test_custom_model_load_weights_receives_original_names_and_dtypes(
             return set(self.loaded)
 
     loader = FlashPackModelLoader(LoadConfig(load_format="flashpack"))
-    monkeypatch.setattr(loader, "_init_ep_weight_filter", lambda model_config: None)
-    monkeypatch.setattr(loader, "_init_pp_weight_filter", lambda model_config: None)
+    monkeypatch.setattr(loader, "_init_ep_weight_filter", lambda *args, **kwargs: None)
+    monkeypatch.setattr(loader, "_init_pp_weight_filter", lambda *args, **kwargs: None)
     monkeypatch.setattr(loader, "track_weights_loading", lambda *args, **kwargs: None)
     model = CustomWeightModel()
     model_config = SimpleNamespace(

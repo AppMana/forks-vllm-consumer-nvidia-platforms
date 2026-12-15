@@ -113,6 +113,7 @@ class _FakeModelRunner:
     kv_block_zeroer = None
     adaptive_verification = None
     rejection_sampler = None
+    speculator = None
     pp_handler = None
     vllm_config = SimpleNamespace(
         num_lookahead_tokens=0,
@@ -967,6 +968,7 @@ def test_spec_verify_warmup_exercises_runtime_temperature_processing(monkeypatch
     states.max_num_reqs = 1
     states.vocab_size = 4
     states.temperature = _CpuStagedArray(np.float32)
+    states.draft_temperature = states.temperature
     states.top_k = _CpuStagedArray(np.int32)
     states.top_p = _CpuStagedArray(np.float32)
     states.min_p = _CpuStagedArray(np.float32)

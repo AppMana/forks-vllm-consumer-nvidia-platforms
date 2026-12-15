@@ -1510,7 +1510,7 @@ def test_later_pipeline_capture_preserves_required_router_tokens(
         gpu_cudagraph_utils.current_platform, "get_global_graph_pool", lambda: object()
     )
     manager = gpu_cudagraph_utils.ModelCudaGraphManager(
-        _create_vllm_config(), torch.device("cpu"), CUDAGraphMode.FULL, 1
+        _create_vllm_config(), torch.device("cpu"), CUDAGraphMode.FULL, {1: 4}
     )
     desc = BatchExecutionDescriptor(
         cg_mode=CUDAGraphMode.FULL, num_tokens=4, num_reqs=4, uniform_token_count=1

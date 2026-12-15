@@ -1466,22 +1466,16 @@ def test_int4_moe_marlin_matches_dequant_reference(input_dtype):
     topk_ids = topk_ids.to(torch.int32)
 
     if input_dtype == torch.int8:
-        from vllm.model_executor.layers.fused_moe import FusedMoEConfig, RoutedExperts
-        from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
+        from tests.kernels.moe.utils import make_dummy_moe_config
+        from vllm.config import VllmConfig
+        from vllm.forward_context import set_forward_context
+        from vllm.model_executor.layers.fused_moe import RoutedExperts
         from vllm.utils.import_utils import has_humming
+        from vllm.v1.worker.workspace import init_workspace_manager
 
         if not has_humming():
             pytest.skip("requires humming for W4A8 INT8 routed experts")
-        moe_cfg = FusedMoEConfig(
-            num_experts=num_experts,
-            experts_per_token=2,
-            hidden_dim=hidden_size,
-            intermediate_size_per_partition=intermediate_size,
-            num_local_experts=num_experts,
-            moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
-            in_dtype=dtype,
-            device=device,
-        )
+        init_workspace_manager(device)
         quant_cfg = Dsv4IntConfig(
             config_groups={
                 "experts_w4a16": {"weights": {"num_bits": 4, "type": "int"}},
@@ -1489,24 +1483,37 @@ def test_int4_moe_marlin_matches_dequant_reference(input_dtype):
             },
             vllm={"kernels": [dsv4_int_module.DENSE_EXPERTS_INT8_ACTIVATION]},
         )
-        method = Dsv4Int4MoEMethod(quant_cfg, moe_cfg)
-        layer = RoutedExperts(
+        moe_cfg = make_dummy_moe_config(
             num_experts=num_experts,
-            top_k=2,
-            hidden_size=hidden_size,
+            hidden_dim=hidden_size,
             intermediate_size=intermediate_size,
-            params_dtype=dtype,
-            quant_config=quant_cfg,
+            experts_per_token=2,
+            in_dtype=dtype,
+        )
+        layer = RoutedExperts(
+            "model.layers.0.mlp.experts",
+            dtype,
+            moe_cfg,
+            quant_cfg,
+            expert_map_manager=SimpleNamespace(
+                local_num_experts=num_experts,
+                num_fused_shared_experts=0,
+                placement_strategy="linear",
+                expert_map=None,
+                expert_mask=None,
+                routing_tables=None,
+                map_global_to_local=lambda index: index,
+            ),
         ).to(device)
         layer.w13_weight.data.copy_(w13_q)
         layer.w13_weight_scale.data.copy_(w13_s)
         layer.w2_weight.data.copy_(w2_q)
         layer.w2_weight_scale.data.copy_(w2_s)
-        method.num_experts = num_experts
-        method.hidden_size = hidden_size
-        method.intermediate_size = intermediate_size
+        method = layer.quant_method
+        assert isinstance(method, Dsv4Int4MoEMethod)
         method.process_weights_after_loading(layer)
-        actual = method.apply(layer, x, topk_weights, topk_ids)
+        with set_forward_context(None, VllmConfig()):
+            actual = method.apply(layer, x, topk_weights, topk_ids)
     else:
         # _repack_int4_for_marlin consumes its input (in-place storage reuse);
         # clone so the dequant reference below still sees the original payload.

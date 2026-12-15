@@ -18,6 +18,7 @@ import pytest
 import torch
 
 from vllm.config import CacheConfig
+from vllm.models.deepseek_v4.compressor import CompressorRingSpec
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_planning import (
     _get_kv_cache_bytes_per_block,
@@ -27,10 +28,13 @@ from vllm.v1.core.kv_cache_planning import (
 from vllm.v1.core.kv_cache_utils import (
     get_max_concurrency_for_kv_cache_config,
 )
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
-    KVCacheSpec,
+    KVCacheLayerConfig,
     MLAAttentionSpec,
-    SlidingWindowMLASpec,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
@@ -61,6 +65,7 @@ def _config(
     )
     config.cache_config.kv_cache_layout = "BLHNC"
     config.cache_config.num_gpu_blocks_override = None
+    config.cache_config.prefix_cache_retention_interval = None
     config.attention_config.hisparse_config = None
     config.scheduler_config.disable_hybrid_kv_cache_manager = False
     config.scheduler_config.max_num_batched_tokens = max_num_batched_tokens
@@ -90,12 +95,13 @@ def _cuda_sm86(monkeypatch) -> None:
     )
 
 
-def _compressor_state_spec(
+def _compressor_state_layer(
     monkeypatch, config, head_dim: int, compress_ratio: int, prefix: str
-) -> KVCacheSpec:
+) -> KVCacheLayerConfig:
     from vllm.models.deepseek_v4 import compressor
 
     monkeypatch.setattr(compressor, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(compressor, "dsv4_swa_replay_enabled", lambda _cfg: False)
     coff = 1 + (compress_ratio == 4)
     cache = compressor.CompressorStateCache(
         state_dim=2 * coff * head_dim,
@@ -103,70 +109,78 @@ def _compressor_state_spec(
         compress_ratio=compress_ratio,
         prefix=prefix,
     )
-    return cache.get_kv_cache_spec(config)
+    return cache.get_kv_cache_config(config)
 
 
-def _mini_specs(monkeypatch, config) -> dict[str, KVCacheSpec]:
-    """Per-layer specs as the DeepSeek V4 layers register them (attention.py,
+def _mini_layers(monkeypatch, config) -> dict[str, KVCacheLayerConfig]:
+    """Per-layer configs as the DeepSeek V4 layers register them (attention.py,
     sparse_swa.py, compressor.py) for the int8_ds_mla cache."""
-    specs: dict[str, KVCacheSpec] = {}
+    layers: dict[str, KVCacheLayerConfig] = {}
     for layer, ratio in enumerate(COMPRESS_RATIOS):
         prefix = f"model.layers.{layer}.attn"
-        specs[f"{prefix}.swa_cache"] = SlidingWindowMLASpec(
-            block_size=64,
-            num_kv_heads=1,
-            head_size=HEAD_DIM,
-            dtype=torch.uint8,
+        layers[f"{prefix}.swa_cache"] = SlidingWindowManager.layer_config(
+            MLAAttentionSpec(
+                block_size=64,
+                num_kv_heads=1,
+                max_tp_shards=1,
+                head_size=HEAD_DIM,
+                dtype=torch.uint8,
+                tokens_per_state=1,
+                cache_dtype_str="int8_ds_mla",
+                state_content_bytes=528,
+                alignment=528,
+                model_version="deepseek_v4",
+            ),
             sliding_window=128,
-            cache_dtype_str="int8_ds_mla",
-            state_content_bytes=528,
-            alignment=528,
-            model_version="deepseek_v4",
         )
         if ratio <= 1:
             continue
         if ratio == 4:
-            specs[f"{prefix}.indexer.k_cache"] = MLAAttentionSpec(
+            layers[f"{prefix}.indexer.k_cache"] = FullAttentionManager.layer_config(
+                MLAAttentionSpec(
+                    block_size=256,
+                    num_kv_heads=1,
+                    max_tp_shards=1,
+                    head_size=INDEX_HEAD_DIM + 4,
+                    dtype=torch.uint8,
+                    tokens_per_state=ratio,
+                    alignment=512,
+                )
+            )
+            layers[f"{prefix}.indexer.compressor.state_cache"] = (
+                _compressor_state_layer(
+                    monkeypatch,
+                    config,
+                    INDEX_HEAD_DIM,
+                    ratio,
+                    f"{prefix}.indexer.compressor.state_cache",
+                )
+            )
+        layers[prefix] = FullAttentionManager.layer_config(
+            MLAAttentionSpec(
                 block_size=256,
                 num_kv_heads=1,
-                head_size=INDEX_HEAD_DIM + 4,
+                max_tp_shards=1,
+                head_size=HEAD_DIM,
                 dtype=torch.uint8,
                 tokens_per_state=ratio,
-                alignment=512,
+                cache_dtype_str="int8_ds_mla",
+                alignment=528,
+                model_version="deepseek_v4",
+                state_content_bytes=528,
             )
-            specs[f"{prefix}.indexer.compressor.state_cache"] = _compressor_state_spec(
-                monkeypatch,
-                config,
-                INDEX_HEAD_DIM,
-                ratio,
-                f"{prefix}.indexer.compressor.state_cache",
-            )
-        specs[prefix] = MLAAttentionSpec(
-            block_size=256,
-            num_kv_heads=1,
-            head_size=HEAD_DIM,
-            dtype=torch.uint8,
-            tokens_per_state=ratio,
-            cache_dtype_str="int8_ds_mla",
-            alignment=528,
-            model_version="deepseek_v4",
-            state_content_bytes=528,
         )
-        specs[f"{prefix}.compressor.state_cache"] = _compressor_state_spec(
+        layers[f"{prefix}.compressor.state_cache"] = _compressor_state_layer(
             monkeypatch, config, HEAD_DIM, ratio, f"{prefix}.compressor.state_cache"
         )
-    return specs
+    return layers
 
 
 def _per_request_blocks(config, groups) -> dict[str, int]:
     """Blocks one request at max_model_len charges per group, keyed by the
-    group's first layer name (the quantity summed by
-    ``get_max_concurrency_for_kv_cache_config``)."""
+    group's first layer name."""
     return {
-        group.layer_names[0]: cdiv(
-            group.kv_cache_spec.max_memory_usage_bytes(config),
-            group.kv_cache_spec.page_size_bytes,
-        )
+        group.layer_names[0]: group.max_allocated_blocks_per_request(config)
         for group in groups
     }
 
@@ -176,8 +190,6 @@ def _swa_blocks(max_in_flight_tokens: int) -> int:
 
 
 def _ring_blocks(window: int, rows_per_block: int, num_speculative_tokens: int):
-    # The ring keeps the compression window plus one speculative step, rounded
-    # up to whole windows (``_c128_ring_capacity`` for C128).
     capacity = cdiv(window + num_speculative_tokens, window) * window
     return capacity // rows_per_block
 
@@ -190,9 +202,7 @@ def _ring_blocks(window: int, rows_per_block: int, num_speculative_tokens: int):
         "enable_prefix_caching",
     ),
     [
-        # The 2026-09-24 in-process measurement.
         (0, 16384, 1, False),
-        # Hilton: DSpark 5, 6144 batched tokens, async scheduling (2 batches).
         (5, 6144, 2, False),
         (5, 6144, 2, True),
     ],
@@ -211,15 +221,12 @@ def test_compressor_states_charge_a_fixed_ring_per_request(
         max_concurrent_batches=max_concurrent_batches,
         enable_prefix_caching=enable_prefix_caching,
     )
-    groups = get_kv_cache_groups(config, _mini_specs(monkeypatch, config))
+    groups = get_kv_cache_groups(config, _mini_layers(monkeypatch, config))
 
-    # The rings pack into the slot the attention groups already need.
-    assert (
-        _get_kv_cache_bytes_per_block(groups, KVCacheLayout.BLHNC) == TRUNK_SLOT_BYTES
-    )
-    kv_cache_config = get_kv_cache_config_from_groups(
-        config, groups, available_memory=KV_CACHE_MEMORY
-    )
+    slot_bytes = _get_kv_cache_bytes_per_block(groups, KVCacheLayout.BLHNC)
+    assert slot_bytes == TRUNK_SLOT_BYTES
+    num_blocks = KV_CACHE_MEMORY // slot_bytes
+    kv_cache_config = get_kv_cache_config_from_groups(config, groups, num_blocks)
     assert kv_cache_config.num_blocks == TRUNK_NUM_BLOCKS
 
     charges = _per_request_blocks(config, groups)
@@ -250,7 +257,7 @@ def test_ring_charge_does_not_grow_with_in_flight_tokens(monkeypatch) -> None:
             max_concurrent_batches=max_concurrent_batches,
             enable_prefix_caching=True,
         )
-        groups = get_kv_cache_groups(config, _mini_specs(monkeypatch, config))
+        groups = get_kv_cache_groups(config, _mini_layers(monkeypatch, config))
         charges.append(_per_request_blocks(config, groups))
     for name in (
         "model.layers.2.attn.indexer.compressor.state_cache",
@@ -274,10 +281,11 @@ def test_cpu_platform_keeps_paged_compressor_state(monkeypatch) -> None:
         enable_prefix_caching=True,
     )
     for ratio, head_dim in ((4, HEAD_DIM), (4, INDEX_HEAD_DIM), (128, HEAD_DIM)):
-        spec = _compressor_state_spec(
+        layer = _compressor_state_layer(
             monkeypatch, config, head_dim, ratio, f"c{ratio}.{head_dim}"
         )
-        assert isinstance(spec, SlidingWindowMLASpec)
+        assert layer.manager_cls is SlidingWindowManager
+        assert not isinstance(layer.spec, CompressorRingSpec)
 
 
 def test_config_fixture_matches_engine_config() -> None:

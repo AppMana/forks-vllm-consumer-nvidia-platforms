@@ -28,7 +28,7 @@ MODEL = "facebook/opt-125m"
 MIDDLEWARE = "vllm.entrypoints.serve.genai_trace_middleware.GenAIContentTraceMiddleware"
 # opt-125m ships no chat template.
 CHAT_TEMPLATE = str(
-    Path(__file__).resolve().parents[3] / "examples" / "template_chatml.jinja"
+    Path(__file__).resolve().parents[4] / "examples" / "template_chatml.jinja"
 )
 
 

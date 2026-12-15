@@ -3,33 +3,33 @@
 """Marlin FP8 must NOT repack `is_bmm=True` linears.
 
 DeepSeek V4-Flash builds `wo_a` as a fused per-group `ColumnParallelLinear`
-with `is_bmm=True` and consumes it directly via ``layer.weight`` /
-``layer.weight_scale_inv`` from a custom FP8 einsum kernel; its ``apply()``
+with `is_bmm=True` and consumes it directly via `layer.weight` /
+`layer.weight_scale_inv` from a custom FP8 einsum kernel; its `apply()`
 is never called.
 
 On sm_8x (Ampere) we lack native FP8 hardware, so the linear-method selector
-picks the Marlin FP8 kernel. Marlin's ``process_weights_after_loading``
-normally repacks the weight via ``gptq_marlin_repack`` into a
-``(size_k // 16, size_n * 16 // pack_factor)`` layout, which mangles the
-``(out, in)`` shape the V4 fp8 einsum reads. The bypass under test keeps
-``is_bmm=True`` layers in canonical FP8 block-quant ``(out, in)`` form.
+picks the Marlin FP8 kernel. Marlin's `process_weights_after_loading`
+normally repacks the weight via `gptq_marlin_repack` into a
+`(size_k // 16, size_n * 16 // pack_factor)` layout, which mangles the
+`(out, in)` shape the V4 fp8 einsum reads. The bypass under test keeps
+`is_bmm=True` layers in canonical FP8 block-quant `(out, in)` form.
 """
+
 from __future__ import annotations
 
 import pytest
 import torch
 
-from vllm.model_executor.kernels.linear.scaled_mm.marlin import (
-    MarlinFP8ScaledMMLinearKernel,
+from vllm.model_executor.kernels.linear.fp8.base import (
+    Fp8LinearLayerConfig,
 )
-from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import (
-    FP8ScaledMMLinearLayerConfig,
+from vllm.model_executor.kernels.linear.fp8.marlin import (
+    MarlinFp8LinearKernel,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
     kFp8Static128BlockSym,
 )
-
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(),
@@ -64,15 +64,15 @@ class _FakeBmmLinear(torch.nn.Module):
             self.bmm_batch_size = 8
 
 
-def _make_kernel(out_features: int, in_features: int) -> MarlinFP8ScaledMMLinearKernel:
-    cfg = FP8ScaledMMLinearLayerConfig(
+def _make_kernel(out_features: int, in_features: int) -> MarlinFp8LinearKernel:
+    cfg = Fp8LinearLayerConfig(
         weight_quant_key=kFp8Static128BlockSym,
         activation_quant_key=kFp8Dynamic128Sym,
         weight_shape=(out_features, in_features),
         input_dtype=torch.bfloat16,
         out_dtype=torch.bfloat16,
     )
-    return MarlinFP8ScaledMMLinearKernel(
+    return MarlinFp8LinearKernel(
         c=cfg,
         layer_param_names=("weight", "weight_scale_inv"),
     )

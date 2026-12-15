@@ -14,8 +14,8 @@ from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
 
 def _padded_decode_batch(num_reqs: int, num_reqs_padded: int, query_len: int):
-    """A uniform decode batch of ``num_reqs`` requests padded to
-    ``num_reqs_padded`` rows for a FULL cudagraph replay: query_start_loc
+    """A uniform decode batch of `num_reqs` requests padded to
+    `num_reqs_padded` rows for a FULL cudagraph replay: query_start_loc
     and seq_lens carry the padded row count, the per-request numpy state
     only the real one, exactly as the model runner builds it."""
     num_tokens = num_reqs * query_len
@@ -43,6 +43,7 @@ def _padded_decode_batch(num_reqs: int, num_reqs_padded: int, query_len: int):
         prompt_lens=None,
         idx_mapping_np=np.arange(num_reqs, dtype=np.intp),
         fast_prefill=None,
+        pcp=None,
         req_ids=[f"r{i}" for i in range(num_reqs)],
     )
 
@@ -54,11 +55,12 @@ def test_full_graph_padding_extends_is_prefilling(
     """A FULL decode graph pads the request rows to the captured size, so the
     is_prefilling vector handed to the attention builders must cover the
     padded rows too (padding rows are decodes). A vector of the unpadded
-    length makes ``split_decodes_and_prefills`` fail with a size mismatch on
+    length makes `split_decodes_and_prefills` fail with a size mismatch on
     the first three-, five- or seven-sequence decode step."""
     state = object.__new__(DefaultModelState)
     state.supports_mm_inputs = False
     state.encoder_cache = None
+    state.mm_prefix_ranges = None
     state.model_config = SimpleNamespace(
         is_mm_prefix_lm=False, rswa_window=None, max_model_len=8192
     )
@@ -92,6 +94,7 @@ def test_unpadded_batch_passes_is_prefilling_through(
     state = object.__new__(DefaultModelState)
     state.supports_mm_inputs = False
     state.encoder_cache = None
+    state.mm_prefix_ranges = None
     state.model_config = SimpleNamespace(
         is_mm_prefix_lm=False, rswa_window=None, max_model_len=8192
     )

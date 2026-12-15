@@ -332,7 +332,7 @@ def _shared_ring_stage_storage(
 def _ring_stage_table_width(vllm_config: VllmConfig, block_size: int) -> int:
     # The width the paged state's block table has, so the paged kernels see
     # the same block-table stride (and specialize the same way) on the stage.
-    from vllm.v1.worker.block_table import get_block_table_width
+    from vllm.v1.kv_cache_interface import get_block_table_width
 
     return get_block_table_width(
         cdiv(vllm_config.model_config.max_model_len, block_size), block_size

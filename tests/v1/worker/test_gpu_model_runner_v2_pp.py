@@ -63,7 +63,6 @@ def test_pp_deferred_steady_verify_is_one_width_k_plus_one_forward() -> None:
         pipeline_parallel_size=2,
         num_speculative_tokens=num_draft_tokens,
         speculative_method="ngram_gpu",
-        use_v2_model_runner=True,
         max_num_batched_tokens=128,
         max_model_len=128,
     )
@@ -304,6 +303,7 @@ def test_chunked_prefill_drafts_only_after_final_chunk(
         num_scheduled_tokens=np.array([num_scheduled_tokens], dtype=np.int32),
         num_computed_prefill_tokens_np=np.array([num_computed_tokens], dtype=np.int32),
         prefill_len_np=np.array([8000], dtype=np.int32),
+        num_draft_tokens_per_req=None,
     )
     runner.execute_model_state = ExecuteModelState(
         input_batch=input_batch,

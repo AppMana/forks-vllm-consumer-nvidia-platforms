@@ -18,6 +18,7 @@ the prompt renders `<think>` but the parser emits the reasoning as
 content, or vice versa.
 """
 
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -34,6 +35,7 @@ from vllm.parser.deepseek_v4 import (
     DeepSeekV4Parser,
 )
 from vllm.parser.engine.parser_engine_config import ParserState
+from vllm.renderers.base import BaseRenderer
 from vllm.tokenizers.deepseek_v4 import get_deepseek_v4_tokenizer
 from vllm.tokenizers.deepseek_v4_encoding import (
     DEFAULT_REASONING_EFFORT,
@@ -63,7 +65,11 @@ class _FakeHfTokenizer:
 
 def _chat_template_kwargs(**request_fields: Any) -> dict[str, Any]:
     request = ChatCompletionRequest(model="m", messages=MESSAGES, **request_fields)
-    return request.build_chat_params(None, "auto").chat_template_kwargs
+    resolved = BaseRenderer.resolve_chat_params(
+        SimpleNamespace(chat_template_config=None),  # type: ignore[arg-type]
+        request.build_chat_params(),
+    )
+    return resolved.chat_template_kwargs
 
 
 def _rendered_prompt(chat_template_kwargs: dict[str, Any]) -> str:
@@ -310,7 +316,10 @@ def test_effort_preamble_appears_once_at_the_front_of_a_conversation():
     request = ChatCompletionRequest(
         model="m", messages=conversation, reasoning_effort="max"
     )
-    kwargs = request.build_chat_params(None, "auto").chat_template_kwargs
+    kwargs = BaseRenderer.resolve_chat_params(
+        SimpleNamespace(chat_template_config=None),  # type: ignore[arg-type]
+        request.build_chat_params(),
+    ).chat_template_kwargs
     tokenizer = get_deepseek_v4_tokenizer(_FakeHfTokenizer())
     prompt = tokenizer.apply_chat_template(conversation, tokenize=False, **kwargs)
 

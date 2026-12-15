@@ -61,7 +61,9 @@ def test_streaming_scores_use_matching_query_and_weight_rows(
             cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE,
         ),
     )
-    monkeypatch.setattr(indexer, "get_tensor_model_parallel_rank", lambda: rank)
+    monkeypatch.setattr(
+        indexer, "get_tensor_model_parallel_rank", lambda: rank, raising=False
+    )
     monkeypatch.setattr(indexer, "_merge_dcp_topk_global", lambda *args, **kw: None)
     monkeypatch.setattr(
         indexer, "indexer_streaming_topk_prefill_enabled", lambda: streaming

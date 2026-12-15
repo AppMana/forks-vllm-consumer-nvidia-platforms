@@ -90,7 +90,6 @@ def test_empty_final_prefill_output_does_not_wedge_max_tokens_guard():
     # frame has drained, the placeholder must not suppress every future step.
     empty_output = ModelRunnerOutput(
         req_ids=[request.request_id],
-        req_id_to_index={request.request_id: 0},
         sampled_token_ids=[[]],
         logprobs=None,
         prompt_logprobs_dict={},
@@ -105,7 +104,6 @@ def test_empty_final_prefill_output_does_not_wedge_max_tokens_guard():
     )
     recovered_output = ModelRunnerOutput(
         req_ids=[request.request_id],
-        req_id_to_index={request.request_id: 0},
         sampled_token_ids=[[123]],
         logprobs=None,
         prompt_logprobs_dict={},
@@ -123,7 +121,6 @@ def test_pp_steady_verify_schedules_real_anchor_without_bonus_placeholder():
         pipeline_parallel_size=2,
         num_speculative_tokens=num_spec,
         speculative_method="ngram_gpu",
-        use_v2_model_runner=True,
         max_num_batched_tokens=128,
         max_model_len=128,
     )
@@ -148,7 +145,6 @@ def test_pp_steady_verify_schedules_real_anchor_without_bonus_placeholder():
 
     model_runner_output = ModelRunnerOutput(
         req_ids=[request.request_id],
-        req_id_to_index={request.request_id: 0},
         sampled_token_ids=[[201, 202, 203, 204, 205]],
         logprobs=None,
         prompt_logprobs_dict={},
@@ -169,7 +165,6 @@ def test_pp_first_verify_keeps_classic_bonus_accounting():
         pipeline_parallel_size=2,
         num_speculative_tokens=num_spec,
         speculative_method="ngram_gpu",
-        use_v2_model_runner=True,
         max_num_batched_tokens=128,
         max_model_len=128,
     )
@@ -195,7 +190,6 @@ def test_preempted_pp_replay_is_removed_from_scheduler_output():
         pipeline_parallel_size=2,
         num_speculative_tokens=5,
         speculative_method="ngram_gpu",
-        use_v2_model_runner=True,
         max_num_batched_tokens=128,
         max_model_len=128,
     )
@@ -212,7 +206,6 @@ def test_preempted_pp_replay_is_removed_from_scheduler_output():
         prefill_output,
         ModelRunnerOutput(
             req_ids=["a", "b"],
-            req_id_to_index={"a": 0, "b": 1},
             sampled_token_ids=[[90], [91]],
             logprobs=None,
             prompt_logprobs_dict={},

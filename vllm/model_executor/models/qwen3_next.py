@@ -732,6 +732,8 @@ class Qwen3NextModel(nn.Module, EagleModelMixin):
 
     @property
     def use_sequence_parallel(self) -> bool:
+        if self.start_layer >= self.end_layer:
+            return False
         return self.layers[self.start_layer].use_attn_reduce_scatter_for_moe
 
     def forward(

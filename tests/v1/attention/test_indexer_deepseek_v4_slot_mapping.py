@@ -603,6 +603,10 @@ def test_indexer_phase_selects_runtime_path_and_capture_fallback(
         compilation_config=SimpleNamespace(cudagraph_mode=None)
     )
     builder.indexer_uses_fp4 = False
+    builder.use_shardq = False
+    builder.use_sp_shardq = False
+    builder.fused_mqa_topk_eligible = False
+    builder.use_adaptive_verification = False
     builder.num_speculative_tokens = 5
     builder.kv_cache_spec = SimpleNamespace(storage_block_size=256, block_size=256)
     builder.decode_lens_buffer = torch.zeros(1024, dtype=torch.int32)
@@ -892,6 +896,7 @@ def test_deepseek_v4_mtp_verifier_rows_stay_on_decode_metadata_path():
     )
     vllm_config.speculative_config = SimpleNamespace(
         num_speculative_tokens=1,
+        max_num_new_slots_for_drafting=0,
         parallel_drafting=False,
         enable_adaptive_verification=False,
         use_dspark=lambda: False,
@@ -945,7 +950,9 @@ def test_deepseek_v4_pp_mtp_forces_flattened_indexer_decode_metadata():
     )
     vllm_config.speculative_config = SimpleNamespace(
         num_speculative_tokens=4,
+        max_num_new_slots_for_drafting=4,
         parallel_drafting=False,
+        enable_adaptive_verification=False,
     )
     vllm_config.parallel_config.pipeline_parallel_size = 2
 

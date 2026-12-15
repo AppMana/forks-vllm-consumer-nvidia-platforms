@@ -3726,7 +3726,6 @@ def test_pp_async_confidence_budget_is_scheduler_authoritative():
         speculative_method="ngram_gpu",
         async_scheduling=True,
         pipeline_parallel_size=2,
-        use_v2_model_runner=True,
     )
     scheduler.adaptive_verification_min_survival_probability = 0.10
     (request,) = create_requests(num_requests=1, num_tokens=1)
@@ -3738,7 +3737,6 @@ def test_pp_async_confidence_budget_is_scheduler_authoritative():
         prefill,
         ModelRunnerOutput(
             req_ids=[request.request_id],
-            req_id_to_index={request.request_id: 0},
             sampled_token_ids=[[7]],
             draft_token_confidences=[[0.99, 0.80, 0.60, 0.10, 0.90]],
         ),
@@ -3767,7 +3765,6 @@ def test_non_async_confidence_budget_trims_returned_drafts():
         prefill,
         ModelRunnerOutput(
             req_ids=[request.request_id],
-            req_id_to_index={request.request_id: 0},
             sampled_token_ids=[[7]],
             draft_token_confidences=[[0.99, 0.80, 0.60, 0.10, 0.90]],
         ),
@@ -3807,7 +3804,6 @@ def test_confidence_budget_fails_open_for_missing_or_malformed_data(confidence):
         prefill,
         ModelRunnerOutput(
             req_ids=[request.request_id],
-            req_id_to_index={request.request_id: 0},
             sampled_token_ids=[[7]],
             **kwargs,
         ),

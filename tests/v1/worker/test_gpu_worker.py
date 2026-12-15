@@ -551,6 +551,7 @@ def test_pp_orders_previous_send_before_entering_next_receive(monkeypatch):
 
     worker = SimpleNamespace(
         _pp_send_work=[PreviousSend()],
+        iteration_timer=None,
         use_v2_model_runner=True,
         model_runner=ModelRunner(),
         annotate_profile=lambda _scheduler_output: nullcontext(),
@@ -625,6 +626,7 @@ def test_pp_receive_reuses_storage_after_send_dependency_is_enqueued(
 
     worker = SimpleNamespace(
         _pp_send_work=[PreviousSend()],
+        iteration_timer=None,
         use_v2_model_runner=True,
         model_runner=ModelRunner(),
         annotate_profile=lambda _scheduler_output: nullcontext(),
@@ -678,6 +680,7 @@ def test_pp_empty_control_turn_preserves_pending_activation_send(monkeypatch):
 
     worker = SimpleNamespace(
         _pp_send_work=[previous_send],
+        iteration_timer=None,
         use_v2_model_runner=True,
         model_runner=ModelRunner(),
         annotate_profile=lambda _scheduler_output: nullcontext(),

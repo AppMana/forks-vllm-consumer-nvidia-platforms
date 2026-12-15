@@ -97,7 +97,12 @@ def test_mhc_warmup_covers_parallel_draft_scheduler_budget() -> None:
     from vllm.config import VllmConfig
 
     config = SimpleNamespace(
-        speculative_config=SimpleNamespace(max_num_new_slots_for_drafting=4),
+        num_lookahead_tokens=0,
+        speculative_config=SimpleNamespace(
+            max_num_new_slots_for_drafting=4,
+            use_dflash=lambda: False,
+            use_dspark=lambda: False,
+        ),
         scheduler_config=SimpleNamespace(
             max_num_batched_tokens=1024,
             max_num_scheduled_tokens=None,

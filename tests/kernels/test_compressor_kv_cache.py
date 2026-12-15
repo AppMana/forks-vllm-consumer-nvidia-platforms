@@ -47,8 +47,7 @@ from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
 )
 from vllm.v1.core.kv_cache_planning import _get_kv_cache_bytes_per_block
 from vllm.v1.kv_cache_interface import (
-    KVCacheGroupSpec,
-    UniformTypeKVCacheSpecs,
+    KVCacheGroup,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
@@ -2456,20 +2455,20 @@ def test_packed_compressor_state_pages_do_not_overlap(monkeypatch):
     cache.dtype = torch.float32
     cache.sliding_window = 8
     config = SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="int8_ds_mla"))
-    specs = {
-        name: cache.get_kv_cache_spec(config)
+    monkeypatch.setattr(
+        compressor_module, "dsv4_swa_replay_enabled", lambda _cfg: False
+    )
+    layers = {
+        name: cache.get_kv_cache_config(config)
         for name in ("compressor.0", "compressor.1")
     }
-    group_spec = UniformTypeKVCacheSpecs.from_specs(specs)
-    assert group_spec is not None
+    group = KVCacheGroup.from_layers(layers)
 
-    stride = _get_kv_cache_bytes_per_block(
-        [KVCacheGroupSpec(list(specs), group_spec)], KVCacheLayout.BLHNC
-    )
+    stride = _get_kv_cache_bytes_per_block([group], KVCacheLayout.BLHNC)
 
-    page = specs["compressor.0"].page_size_bytes
-    assert page == specs["compressor.1"].page_size_bytes
-    assert page >= specs["compressor.0"].real_page_size_bytes
+    page = layers["compressor.0"].spec.page_size_bytes
+    assert page == layers["compressor.1"].spec.page_size_bytes
+    assert page >= layers["compressor.0"].spec.real_page_size_bytes
     # Packed int8_ds_mla blocks are written with 16-byte vectorized stores, so
     # every layer page has to be a whole number of 16-byte units for the second
     # layer's offset to stay aligned.

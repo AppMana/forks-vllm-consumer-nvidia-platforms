@@ -556,7 +556,7 @@ def _dequantize_global_slots_int8_ds_mla_cache_kernel(
     scale = tl.load(
         (cache_base + 512).to(tl.pointer_type(tl.float32)), mask=valid, other=0.0
     )
-    tl.store(out_base, (q * scale).to(tl.bfloat16), mask=valid & (offsets < 512))
+    tl.store(out_base, (q * scale).to(tl.bfloat16), mask=offsets < 512)
 
 
 def dequantize_global_slots_int8_ds_mla_cache(
@@ -1597,6 +1597,9 @@ def compute_global_topk_indices_and_lens(
     block_table: torch.Tensor,
     block_size: int,
     is_valid_token: torch.Tensor,
+    *,
+    global_topk_indices: torch.Tensor | None = None,
+    topk_lens: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Map local topk indices to global KV cache slots and count valid entries.
 
@@ -1606,8 +1609,12 @@ def compute_global_topk_indices_and_lens(
     3. Masking padding tokens to length 0
     """
     num_tokens = topk_indices.shape[0]
-    global_topk_indices = torch.empty_like(topk_indices)
-    topk_lens = torch.empty(num_tokens, dtype=torch.int32, device=topk_indices.device)
+    if global_topk_indices is None:
+        global_topk_indices = torch.empty_like(topk_indices)
+    if topk_lens is None:
+        topk_lens = torch.empty(
+            num_tokens, dtype=torch.int32, device=topk_indices.device
+        )
     _COMPUTE_GLOBAL_TOPK_INDICES_AND_LENS_KERNEL(
         global_topk_indices,
         topk_lens,
@@ -1663,7 +1670,7 @@ class ComputeGlobalTopkIndicesAndLensKernel(
                 mask=mask,
                 other=-1,
             )
-            is_valid = local_idx >= 0
+            is_valid = (local_idx >= 0) & is_valid_token
 
             block_indices = local_idx // block_size
             block_numbers = tl.load(

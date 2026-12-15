@@ -311,7 +311,11 @@ def test_qwen_hybrid_pp_only_allocates_required_target_embeddings(
         ),
         speculative_config=None
         if method is None
-        else SimpleNamespace(method=method, draft_lm_head_quantization=None),
+        else SimpleNamespace(
+            method=method,
+            draft_lm_head_quantization=None,
+            use_multi_module_mtp=lambda: False,
+        ),
         quant_config=None,
     )
     model = qwen.Qwen3_5Model(vllm_config=config)
@@ -382,7 +386,11 @@ def test_qwen_mtp_avoids_temporary_vocab_copies(
         ),
         speculative_config=None
         if method is None
-        else SimpleNamespace(method=method, draft_lm_head_quantization=None),
+        else SimpleNamespace(
+            method=method,
+            draft_lm_head_quantization=None,
+            use_multi_module_mtp=lambda: False,
+        ),
         load_config=SimpleNamespace(load_format=load_format),
         quant_config=None,
     )

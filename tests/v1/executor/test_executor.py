@@ -245,6 +245,9 @@ class _FakeWorker:
     def execute_model(self, scheduler_output):
         raise self._error
 
+    def next_kv_transfer_poll_time(self) -> float | None:
+        return None
+
 
 def _make_worker_proc(rank: int, rpc_items: list, error: Exception) -> WorkerProc:
     proc = WorkerProc.__new__(WorkerProc)
@@ -280,7 +283,7 @@ def test_worker_busy_loop_non_output_rank_error_is_fatal(monkeypatch):
     oom = torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 2.23 GiB")
     proc = _make_worker_proc(
         rank=0,
-        rpc_items=[("execute_model", (None,), {}, 11)],
+        rpc_items=[(0, "execute_model", (None,), {}, 11)],
         error=oom,
     )
     with pytest.raises(_HardExit):
@@ -298,13 +301,14 @@ def test_worker_busy_loop_output_rank_error_returns_failure():
     oom = torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 2.23 GiB")
     proc = _make_worker_proc(
         rank=11,
-        rpc_items=[("execute_model", (None,), {}, 11)],
+        rpc_items=[(0, "execute_model", (None,), {}, 11)],
         error=oom,
     )
     with pytest.raises(_BroadcastMQDrained):
         proc.worker_busy_loop()
     assert len(proc.worker_response_mq.enqueued) == 1
-    status, result = proc.worker_response_mq.enqueued[0]
+    call_id, status, result = proc.worker_response_mq.enqueued[0]
+    assert call_id == 0
     assert status == WorkerProc.ResponseStatus.FAILURE
     assert "CUDA out of memory" in result
 
@@ -315,13 +319,14 @@ def test_worker_busy_loop_collective_rpc_error_returns_failure():
     err = RuntimeError("boom")
     proc = _make_worker_proc(
         rank=0,
-        rpc_items=[("execute_model", (None,), {}, None)],
+        rpc_items=[(0, "execute_model", (None,), {}, None)],
         error=err,
     )
     with pytest.raises(_BroadcastMQDrained):
         proc.worker_busy_loop()
     assert len(proc.worker_response_mq.enqueued) == 1
-    status, result = proc.worker_response_mq.enqueued[0]
+    call_id, status, result = proc.worker_response_mq.enqueued[0]
+    assert call_id == 0
     assert status == WorkerProc.ResponseStatus.FAILURE
     assert "boom" in result
 

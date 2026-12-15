@@ -95,6 +95,9 @@ def test_cuda_uva_imports_kernels_before_op_lookup(monkeypatch):
                 raising=False,
             )
 
+        def get_accelerator_view_from_cpu_tensor(self, cpu_tensor):
+            return torch.ops._C.get_cuda_view_from_cpu_tensor(cpu_tensor)
+
     fake_platform = FakePlatform()
     monkeypatch.setattr(vllm.platforms, "current_platform", fake_platform)
     monkeypatch.delattr(torch.ops._C, "get_cuda_view_from_cpu_tensor", raising=False)

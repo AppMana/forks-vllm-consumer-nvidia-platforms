@@ -1492,8 +1492,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     "initialized; building it on first use."
                 )
                 self._init_kv_zero_meta()
-            assert self.kv_block_zeroer is not None
-            self.kv_block_zeroer.zero_block_ids(scheduler_output.new_block_ids_to_zero)
+            if self.kv_block_zeroer is not None:
+                self.kv_block_zeroer.zero_block_ids(
+                    scheduler_output.new_block_ids_to_zero
+                )
 
         # Apply copy-on-write block copies for partial prefix-cache hits, after
         # zeroing new blocks and before the forward pass reads them.

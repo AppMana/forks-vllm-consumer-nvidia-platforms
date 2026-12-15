@@ -5,12 +5,13 @@
 from __future__ import annotations
 
 import os
+from types import SimpleNamespace
 
 import pytest
 import torch
 
-from vllm.model_executor.layers.fused_moe import FusedMoEConfig, RoutedExperts
-from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
+from tests.kernels.moe.utils import make_dummy_moe_config
+from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.quantization.dsv4_int import (
     Dsv4Int4MoEMethod,
     Dsv4IntConfig,
@@ -61,32 +62,34 @@ def _make_layer(
         },
         vllm={"kernels": [DENSE_EXPERTS_INT8_ACTIVATION] if int8_activations else []},
     )
-    moe_cfg = FusedMoEConfig(
+    moe_cfg = make_dummy_moe_config(
         num_experts=experts,
-        experts_per_token=TOPK,
         hidden_dim=HIDDEN_SIZE,
-        intermediate_size_per_partition=INTERMEDIATE_SIZE,
-        num_local_experts=experts,
-        moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+        intermediate_size=INTERMEDIATE_SIZE,
+        experts_per_token=TOPK,
         in_dtype=torch.bfloat16,
-        device=device,
     )
     layer = RoutedExperts(
-        num_experts=experts,
-        top_k=TOPK,
-        hidden_size=HIDDEN_SIZE,
-        intermediate_size=INTERMEDIATE_SIZE,
-        params_dtype=torch.bfloat16,
-        quant_config=quant_cfg,
+        "model.layers.0.mlp.experts",
+        torch.bfloat16,
+        moe_cfg,
+        quant_cfg,
+        expert_map_manager=SimpleNamespace(
+            local_num_experts=experts,
+            num_fused_shared_experts=0,
+            placement_strategy="linear",
+            expert_map=None,
+            expert_mask=None,
+            routing_tables=None,
+            map_global_to_local=lambda index: index,
+        ),
     ).to(device)
     layer.w13_weight.data.copy_(w13_source)
     layer.w2_weight.data.copy_(w2_source)
     layer.w13_weight_scale.data.copy_(w13_scale_source)
     layer.w2_weight_scale.data.copy_(w2_scale_source)
-    method = Dsv4Int4MoEMethod(quant_cfg, moe_cfg)
-    method.num_experts = experts
-    method.hidden_size = HIDDEN_SIZE
-    method.intermediate_size = INTERMEDIATE_SIZE
+    method = layer.quant_method
+    assert isinstance(method, Dsv4Int4MoEMethod)
     method.process_weights_after_loading(layer)
     return layer, method
 
@@ -95,8 +98,11 @@ def _make_layer(
 @pytest.mark.skipif(not has_humming(), reason="requires humming for W4A8")
 @pytest.mark.parametrize("tokens", [1024, 8192])
 def test_dsv4_marlin_prefill_w4a16_vs_w4a8(tokens: int) -> None:
+    from vllm.v1.worker.workspace import init_workspace_manager
+
     torch.manual_seed(121 + tokens)
     device = torch.device("cuda")
+    init_workspace_manager(device)
     experts = 16
     w13_source = torch.randint(
         -128,
@@ -159,8 +165,17 @@ def test_dsv4_marlin_prefill_w4a16_vs_w4a8(tokens: int) -> None:
     )
 
     def call(name: str):
+        from vllm.config import VllmConfig
+        from vllm.forward_context import (
+            is_forward_context_available,
+            set_forward_context,
+        )
+
         layer, method = variants[name]
-        return method.apply(layer, x, topk_weights, topk_ids)
+        if is_forward_context_available():
+            return method.apply(layer, x, topk_weights, topk_ids)
+        with set_forward_context(None, VllmConfig()):
+            return method.apply(layer, x, topk_weights, topk_ids)
 
     outputs = {name: call(name) for name in variants}
     for name, output in outputs.items():

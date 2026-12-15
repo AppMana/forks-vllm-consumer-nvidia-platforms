@@ -6,19 +6,19 @@ not max_model_len.
 Two independent decode-step allocations were sized by max_model_len:
 
 A. Indexer decode logits: the sm86 Triton paged-MQA-logits fallback was called
-   without ``token_count``, allocating a [rows, max_model_len]-wide fp32 logits
+   without `token_count`, allocating a [rows, max_model_len]-wide fp32 logits
    scratch, -inf-filling the full width, and making the top-k scan the full
    width -- every decode step, per compress-4 layer (up to 256x oversize at
    short contexts).
 
 B. C128A decode gather width: the padded C128A topk index view
    (cdiv(max_model_len/128, 128)*128 == 8192 columns at 1M) was passed to the
-   flash_mla decode kernel unnarrowed, so the kernel's per-call ``sel_kv``
+   flash_mla decode kernel unnarrowed, so the kernel's per-call `sel_kv`
    scratch was sized T x (swa_topk + 8192) x 512 bf16 regardless of the
    batch's actual compressed context.
 
-Both bounds derive from ``max_seq_len`` on the built attention metadata; the
-runner builds capture-time metadata with ``max_seq_len = max_model_len``
+Both bounds derive from `max_seq_len` on the built attention metadata; the
+runner builds capture-time metadata with `max_seq_len = max_model_len`
 (gpu_model_runner._build_attention_metadata, for_cudagraph_capture=True), so
 inside FULL cudagraphs the widths stay full and replays serve any context.
 The scratch is masked/-inf'd, so narrowing must not change results: the
@@ -40,8 +40,7 @@ from vllm.v1.attention.backends.mla.indexer import (
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 requires_sm8x = pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or torch.cuda.get_device_capability()[0] != 8,
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 8,
     reason="requires an Ampere (sm_8x) GPU",
 )
 
@@ -110,8 +109,9 @@ def _make_paged_logits_inputs(
     return q, kv_cache, weights, context_lens, block_tables
 
 
-def _call_paged_logits(q, kv_cache, weights, context_lens, block_tables,
-                       max_model_len, token_count=None):
+def _call_paged_logits(
+    q, kv_cache, weights, context_lens, block_tables, max_model_len, token_count=None
+):
     kwargs = {}
     if token_count is not None:
         kwargs["token_count"] = token_count
@@ -165,7 +165,7 @@ def test_indexer_decode_metadata_carries_max_context_len():
         num_kv_heads=1,
         head_size=132,
         dtype=torch.uint8,
-        compress_ratio=4,
+        tokens_per_state=4,
     )
     vllm_config = create_vllm_config(
         model_name="deepseek-ai/DeepSeek-V2-Lite-Chat",
@@ -181,6 +181,7 @@ def test_indexer_decode_metadata_carries_max_context_len():
         layer_names=["dummy"],
         vllm_config=vllm_config,
         device=device,
+        block_table_width=16,
     )
 
     # Two single-token decode requests.
@@ -195,9 +196,7 @@ def test_indexer_decode_metadata_carries_max_context_len():
         num_actual_tokens=2,
         max_query_len=1,
         max_seq_len=519,
-        block_table_tensor=torch.zeros(
-            (2, 16), dtype=torch.int32, device=device
-        ),
+        block_table_tensor=torch.zeros((2, 16), dtype=torch.int32, device=device),
         slot_mapping=torch.zeros(2, dtype=torch.int64, device=device),
         causal=True,
     )
@@ -212,7 +211,7 @@ def test_paged_logits_dispatch_accepts_token_count():
     max_model_len = 4096
     q, kv, w, ctx, bt = _make_paged_logits_inputs(2, 1, [100, 500], max_model_len)
     out = _call_paged_logits(q, kv, w, ctx, bt, max_model_len, token_count=512)
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     assert out.shape == (2, 512)
     assert out.is_contiguous()
 
@@ -221,8 +220,8 @@ def test_paged_logits_dispatch_accepts_token_count():
 @pytest.mark.parametrize(
     "context_lens_values",
     [
-        [100, 127],       # below one 128 tile
-        [128, 129],       # tile boundary
+        [100, 127],  # below one 128 tile
+        [128, 129],  # tile boundary
         [255, 256],
         [500, 1000],
         [1, 2047],
@@ -243,27 +242,21 @@ def test_paged_logits_bit_identical_narrowed_vs_full(context_lens_values):
     narrowed = _call_paged_logits(
         q, kv, w, ctx, bt, max_model_len, token_count=token_count
     )
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     assert narrowed.shape == (batch_size, token_count)
     assert torch.equal(full[:, :token_count], narrowed)
     # All full-width columns beyond the narrowed width are masked.
     assert torch.isneginf(full[:, token_count:]).all()
 
     workspace = torch.zeros(1024 * 1024, dtype=torch.uint8, device=q.device)
-    idx_full = torch.full(
-        (batch_size, topk), -1, dtype=torch.int32, device=q.device
-    )
+    idx_full = torch.full((batch_size, topk), -1, dtype=torch.int32, device=q.device)
     idx_narrow = torch.full_like(idx_full, -1)
-    torch.ops._C.persistent_topk(
-        full, ctx, idx_full, workspace, topk, full.shape[1]
-    )
+    torch.ops._C.persistent_topk(full, ctx, idx_full, workspace, topk, full.shape[1])
     torch.ops._C.persistent_topk(
         narrowed, ctx, idx_narrow, workspace, topk, narrowed.shape[1]
     )
-    torch.cuda.synchronize()
-    assert torch.equal(
-        idx_full.sort(dim=1).values, idx_narrow.sort(dim=1).values
-    )
+    torch.accelerator.synchronize()
+    assert torch.equal(idx_full.sort(dim=1).values, idx_narrow.sort(dim=1).values)
 
 
 @requires_sm8x
@@ -279,15 +272,13 @@ def test_paged_logits_narrowed_peak_allocation():
 
     # Warm up allocator/JIT.
     _call_paged_logits(q, kv, w, ctx, bt, max_model_len, token_count=token_count)
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
 
-    torch.cuda.reset_peak_memory_stats()
-    base = torch.cuda.memory_allocated()
-    out = _call_paged_logits(
-        q, kv, w, ctx, bt, max_model_len, token_count=token_count
-    )
-    torch.cuda.synchronize()
-    peak_delta = torch.cuda.max_memory_allocated() - base
+    torch.accelerator.reset_peak_memory_stats()
+    base = torch.accelerator.memory_allocated()
+    out = _call_paged_logits(q, kv, w, ctx, bt, max_model_len, token_count=token_count)
+    torch.accelerator.synchronize()
+    peak_delta = torch.accelerator.max_memory_allocated() - base
     full_bytes = rows * max_model_len * 4
     narrow_bytes = rows * token_count * 4
     # Way below the full-width allocation; roomy upper bound for the narrow one.
@@ -313,7 +304,7 @@ def test_paged_logits_cudagraph_capture_replay():
         )
         # Warm up (JIT + allocator) outside capture.
         fn()
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g):
             out = fn()
@@ -326,11 +317,11 @@ def test_paged_logits_cudagraph_capture_replay():
         for new_ctx in (123, 1024, 2000):
             ctx.fill_(new_ctx)
             g.replay()
-            torch.cuda.synchronize()
+            torch.accelerator.synchronize()
             ref = _call_paged_logits(
                 q, kv, w, ctx, bt, max_model_len, token_count=token_count
             )
-            torch.cuda.synchronize()
+            torch.accelerator.synchronize()
             assert torch.equal(out, ref), (batch_size, new_ctx)
 
 
@@ -397,9 +388,7 @@ def test_sm86_forward_decode_narrows_c128a_extra_indices(monkeypatch):
             device=q.device,
         )
 
-    monkeypatch.setattr(
-        sm86_attention, "sparse_mla_decode_int8", fake_decode_int8
-    )
+    monkeypatch.setattr(sm86_attention, "sparse_mla_decode_int8", fake_decode_int8)
 
     heads = 8
     swa_window = 64
@@ -418,23 +407,17 @@ def test_sm86_forward_decode_narrows_c128a_extra_indices(monkeypatch):
     swa_metadata = SimpleNamespace(
         num_decodes=num_decode_tokens,
         num_decode_tokens=num_decode_tokens,
-        is_valid_token=torch.ones(
-            num_decode_tokens, dtype=torch.bool, device=device
-        ),
+        is_valid_token=torch.ones(num_decode_tokens, dtype=torch.bool, device=device),
         decode_swa_indices=torch.zeros(
             (num_decode_tokens, swa_window), dtype=torch.int32, device=device
         ),
-        decode_swa_lens=torch.ones(
-            num_decode_tokens, dtype=torch.int32, device=device
-        ),
+        decode_swa_lens=torch.ones(num_decode_tokens, dtype=torch.int32, device=device),
         block_size=16,
     )
     attn_metadata = SimpleNamespace(
         block_size=256 * 128,
         max_seq_len=max_seq_len,
-        c128a_global_decode_topk_indices=buffer.view(
-            num_decode_tokens, 1, full_width
-        ),
+        c128a_global_decode_topk_indices=buffer.view(num_decode_tokens, 1, full_width),
         c128a_decode_topk_lens=topk_lens,
     )
     kv_cache = torch.zeros((8, 16, 528), dtype=torch.uint8, device=device)
@@ -498,17 +481,15 @@ def test_c128a_narrowed_indices_decode_bit_identical_and_smaller_scratch(
     extra_rows, extra_scales = make_cache(extra_blocks)
 
     swa_topk = 64
-    swa_indices = torch.arange(
-        swa_topk, dtype=torch.int32, device=device
-    ).expand(T, swa_topk).contiguous()
+    swa_indices = (
+        torch.arange(swa_topk, dtype=torch.int32, device=device)
+        .expand(T, swa_topk)
+        .contiguous()
+    )
     swa_lens = torch.full((T,), swa_topk, dtype=torch.int32, device=device)
 
-    extra_full = torch.full(
-        (T, full_width), -1, dtype=torch.int32, device=device
-    )
-    extra_full[:, :ctx_rows] = torch.arange(
-        ctx_rows, dtype=torch.int32, device=device
-    )
+    extra_full = torch.full((T, full_width), -1, dtype=torch.int32, device=device)
+    extra_full[:, :ctx_rows] = torch.arange(ctx_rows, dtype=torch.int32, device=device)
     extra_lens = torch.full((T,), ctx_rows, dtype=torch.int32, device=device)
     extra_narrow = extra_full[:, :narrow_width].contiguous()
 
@@ -530,28 +511,28 @@ def test_c128a_narrowed_indices_decode_bit_identical_and_smaller_scratch(
     # Default split heuristic: numerically equivalent (bf16 split-combine
     # reordering only; measured max abs diff ~2.4e-4).
     out_full = run(extra_full)
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     out_narrow = run(extra_narrow)
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     torch.testing.assert_close(out_full, out_narrow, rtol=1e-2, atol=2e-3)
 
     # Pinned single split: bit-identical.
     monkeypatch.setenv("FLASH_MLA_SLOTS_PER_SPLIT", "999999999")
     out_full_1s = run(extra_full)
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     out_narrow_1s = run(extra_narrow)
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     assert torch.equal(out_full_1s, out_narrow_1s)
     monkeypatch.delenv("FLASH_MLA_SLOTS_PER_SPLIT")
 
     def peak_bytes(extra_indices):
         run(extra_indices)  # warm
-        torch.cuda.synchronize()
-        torch.cuda.reset_peak_memory_stats()
-        base = torch.cuda.memory_allocated()
+        torch.accelerator.synchronize()
+        torch.accelerator.reset_peak_memory_stats()
+        base = torch.accelerator.memory_allocated()
         out = run(extra_indices)
-        torch.cuda.synchronize()
-        peak = torch.cuda.max_memory_allocated() - base
+        torch.accelerator.synchronize()
+        peak = torch.accelerator.max_memory_allocated() - base
         del out
         return peak
 

@@ -1,29 +1,29 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Weight loading on a zero-layer PP rank (VLLM_PP_LAYER_PARTITION tail
-``...,4,0``).
+`...,4,0`).
 
 test_pp_zero_layer_last_rank.py pins down the zero-layer *forward* tail; this
 file pins down the *load* path that crashed live on probe-113 (PP=12,
-partition ``3,4,4,4,4,4,4,4,4,4,4,0``): rank 11 owns zero decoder layers, the
-PP weight filter strips every ``layers.N.*`` tensor before it leaves disk, and
-``DeepseekV4Model.load_weights`` then calls ``get_expert_mapping`` whose
-``next(iter(islice(self.layers, start, end)))`` raises StopIteration on the
-empty slice. That StopIteration surfaces inside ``AutoWeightsLoader``'s
-``_load_module`` generator, so PEP 479 turns it into
-``RuntimeError: generator raised StopIteration``.
+partition `3,4,4,4,4,4,4,4,4,4,4,0`): rank 11 owns zero decoder layers, the
+PP weight filter strips every `layers.N.*` tensor before it leaves disk, and
+`DeepseekV4Model.load_weights` then calls `get_expert_mapping` whose
+`next(iter(islice(self.layers, start, end)))` raises StopIteration on the
+empty slice. That StopIteration surfaces inside `AutoWeightsLoader`'s
+`_load_module` generator, so PEP 479 turns it into
+`RuntimeError: generator raised StopIteration`.
 
 The loading test goes through the real chain: a synthetic sharded safetensors
-checkpoint on disk -> ``safetensors_weights_iterator`` with a zero-layer
-``local_layer_range`` -> the production weights mapper ->
-``AutoWeightsLoader(parent)`` exactly as
-``DeepseekV4ForCausalLM.load_weights`` builds it. The rank's own tensors
-(final norm, lm_head) must load; ``mtp.*`` stays skipped for the target model
+checkpoint on disk -> `safetensors_weights_iterator` with a zero-layer
+`local_layer_range` -> the production weights mapper ->
+`AutoWeightsLoader(parent)` exactly as
+`DeepseekV4ForCausalLM.load_weights` builds it. The rank's own tensors
+(final norm, lm_head) must load; `mtp.*` stays skipped for the target model
 (the mapper maps it to None)
-(the DSpark draft loads them through its own ``DeepseekV4MTP.load_weights``,
+(the DSpark draft loads them through its own `DeepseekV4MTP.load_weights`,
 whose mtp layer dict is never empty on the draft rank).
 
-CPU-only: the model instance is built by bypassing ``__init__`` (same idiom as
+CPU-only: the model instance is built by bypassing `__init__` (same idiom as
 test_pp_zero_layer_last_rank.py).
 """
 
@@ -52,7 +52,7 @@ class _ParamModule(nn.Module):
 
 def _make_zero_layer_model(monkeypatch) -> m.DeepseekV4Model:
     monkeypatch.setattr(m, "get_tensor_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(m, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(m, "get_tensor_model_parallel_rank", lambda: 0, raising=False)
     inst = m.DeepseekV4Model.__new__(m.DeepseekV4Model)
     nn.Module.__init__(inst)
     inst.config = SimpleNamespace(
@@ -71,8 +71,8 @@ def _make_zero_layer_model(monkeypatch) -> m.DeepseekV4Model:
 
 
 class _CausalStandIn(nn.Module):
-    """Structural stand-in for DeepseekV4ForCausalLM: ``model`` child plus the
-    last-rank ``lm_head``."""
+    """Structural stand-in for DeepseekV4ForCausalLM: `model` child plus the
+    last-rank `lm_head`."""
 
     def __init__(self, model: m.DeepseekV4Model):
         super().__init__()
@@ -82,7 +82,7 @@ class _CausalStandIn(nn.Module):
 
 def _write_checkpoint(tmp_path) -> list[str]:
     """Two-shard checkpoint in the DSV4 naming convention (no leading
-    ``model.`` prefix): one backbone shard, one shared shard. On the staged
+    `model.` prefix): one backbone shard, one shared shard. On the staged
     zero-layer rank the backbone shard is a symlink whose header is still
     readable -- the PP filter must skip its tensors before get_tensor()."""
     backbone = {}
@@ -142,9 +142,7 @@ def test_zero_layer_rank_loads_sharded_checkpoint(monkeypatch, tmp_path):
     torch.testing.assert_close(
         inst.norm.weight.data, torch.arange(H, dtype=torch.float32)
     )
-    torch.testing.assert_close(
-        parent.lm_head.weight.data, torch.full((V, H), 3.0)
-    )
+    torch.testing.assert_close(parent.lm_head.weight.data, torch.full((V, H), 3.0))
     # Backbone and expert tensors never reach the model on this rank, and the
     # target model never loads mtp.* (the DSpark draft owns those).
     assert not any(".layers." in name or "mtp." in name for name in loaded)

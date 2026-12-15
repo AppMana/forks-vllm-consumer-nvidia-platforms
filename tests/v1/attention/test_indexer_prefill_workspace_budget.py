@@ -3,7 +3,7 @@
 """Prefill K-gather workspace budget.
 
 The chunk planner and every workspace reservation use one maximum-length
-request, replacing the old ``max_model_len * 40`` sizing.
+request, replacing the old `max_model_len * 40` sizing.
 """
 
 from types import SimpleNamespace
@@ -20,7 +20,6 @@ from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerMetadataBuilder,
     get_max_prefill_buffer_size,
-    split_indexer_prefill_chunks,
 )
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
@@ -78,7 +77,7 @@ def test_chunk_planner_never_plans_gather_larger_than_reservation():
     for rows in workloads:
         seq_lens = torch.tensor(rows, dtype=torch.int64)
         query_lens = torch.ones_like(seq_lens)
-        chunks = split_indexer_prefill_chunks(
+        chunks = DeepseekV32IndexerMetadataBuilder._split_indexer_prefill_chunks(
             seq_lens, query_lens, planner_budget, MAX_LOGITS_BYTES
         )
         assert chunks
@@ -107,7 +106,7 @@ def test_indexer_builder_budget_matches_layer_reservation():
         num_kv_heads=1,
         head_size=128,
         dtype=torch.bfloat16,
-        compress_ratio=COMPRESS_RATIO,
+        tokens_per_state=COMPRESS_RATIO,
     )
     vllm_config = create_vllm_config(
         model_name="deepseek-ai/DeepSeek-V2-Lite-Chat",
@@ -123,6 +122,7 @@ def test_indexer_builder_budget_matches_layer_reservation():
         layer_names=["dummy"],
         vllm_config=vllm_config,
         device=torch.device("cuda"),
+        block_table_width=16,
     )
     assert builder.max_prefill_buffer_size == get_max_prefill_buffer_size(
         vllm_config, COMPRESS_RATIO
@@ -212,6 +212,8 @@ def test_gather_prefill_warmup_still_reserves_bf16_workspace(
         max_model_len=PRODUCTION_MAX_MODEL_LEN,
         window_size=128,
         max_num_batched_tokens=8192,
+        max_image_tokens=0,
+        topk_indices_buffer=torch.empty((1, 2048), dtype=torch.int32),
     )
     if use_sm86_triton_prefill:
         from vllm.models.deepseek_v4.nvidia_imma.attention import (
@@ -234,6 +236,7 @@ def test_gather_prefill_warmup_still_reserves_bf16_workspace(
 
     expected_n = cdiv(PRODUCTION_MAX_MODEL_LEN, COMPRESS_RATIO)
     expected_m = expected_n + 128 + 8192
+    expected_combined_topk = round_up(2048 + 128, 128)
     assert manager.calls == [
         (
             (
@@ -244,6 +247,8 @@ def test_gather_prefill_warmup_still_reserves_bf16_workspace(
                 ),
                 torch.bfloat16,
             ),
+            ((8192, expected_combined_topk), torch.int32),
+            ((8192,), torch.int32),
         )
     ]
 

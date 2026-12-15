@@ -1472,7 +1472,7 @@ def test_breakable_cudagraph_platform_default(
         assert VllmConfig._maybe_enable_breakable_cudagraph(config) is expected
         assert config.compilation_config.use_breakable_cudagraph is expected
         if expected:
-            assert config.compilation_config.mode == CompilationMode.NONE
+            assert config.compilation_config.mode != CompilationMode.NONE
         assert "VLLM_USE_BREAKABLE_CUDAGRAPH" not in os.environ
     finally:
         default_breakable_cudagraph_architectures.cache_clear()

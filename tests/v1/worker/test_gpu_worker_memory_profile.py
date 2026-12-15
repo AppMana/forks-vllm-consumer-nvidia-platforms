@@ -15,6 +15,11 @@ class _FakeModelRunner:
 
 
 def _make_worker(*, model_type: str, pipeline_parallel_size: int) -> Worker:
+    import torch
+
+    from vllm.v1.worker.workspace import init_workspace_manager
+
+    init_workspace_manager(torch.device("cpu"))
     worker = Worker.__new__(Worker)
     worker.cache_config = SimpleNamespace(kv_cache_memory_bytes=1234)
     worker.init_snapshot = SimpleNamespace(free_memory=8 * 1024**3)

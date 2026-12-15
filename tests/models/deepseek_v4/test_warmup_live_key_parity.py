@@ -2,11 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The warmup key set must equal the key set the live path launches.
 
-``VllmJitKernel`` subclasses declare, in ``get_warmup_keys()``, the exact
+`VllmJitKernel` subclasses declare, in `get_warmup_keys()`, the exact
 Triton compile keys the serving path will ask for. When the two drift the
 failure is silent in every way that matters: the kernel simply JIT-compiles
 inside the first real request of that shape, or -- worse -- warmup compiles a
-constexpr the live path can never produce (``COMPRESS_RATIO=0``, a divisor of
+constexpr the live path can never produce (`COMPRESS_RATIO=0`, a divisor of
 zero) while never compiling the one it does.
 
 14d3908be2 found three drifts of exactly this kind after the upstream merge.
@@ -39,7 +39,7 @@ def make_vllm_config(
 ) -> SimpleNamespace:
     """A VllmConfig stand-in for this checkpoint's shape.
 
-    The warmup paths read config only through ``getattr`` chains, and a real
+    The warmup paths read config only through `getattr` chains, and a real
     VllmConfig would need a model on disk, so a namespace keeps the test
     hermetic without weakening what it checks.
     """
@@ -60,27 +60,28 @@ def make_vllm_config(
             prefill_context_parallel_size=1,
             cp_kv_cache_interleave_size=1,
         ),
+        attention_config=SimpleNamespace(sparse_mla_shard_q=False),
     )
 
 
 def live_combine_topk_swa_keys(vllm_config: SimpleNamespace) -> set:
-    """The keys ``combine_topk_swa_indices`` actually launches, from config.
+    """The keys `combine_topk_swa_indices` actually launches, from config.
 
-    Mirrors ``DeepseekV4FlashMLAImpl._forward_prefill`` (nvidia/flashmla.py):
+    Mirrors `DeepseekV4FlashMLAImpl._forward_prefill` (nvidia/flashmla.py):
 
-    * SWA-only layers (ratio <= 1) pass the full-width ``topk_indices_buffer``
-      and pin ``TOP_K=0``;
-    * C4A layers pass that same buffer and take ``top_k`` from its width;
+    * SWA-only layers (ratio <= 1) pass the full-width `topk_indices_buffer`
+      and pin `TOP_K=0`;
+    * C4A layers pass that same buffer and take `top_k` from its width;
     * every other ratio passes the C128A prefill buffer, whose width comes
-      from ``max_model_len``.
+      from `max_model_len`.
 
-    ``topk_indices_buffer`` is allocated ``[max_num_batched_tokens,
-    index_topk]`` in nvidia/model.py, so its width is ``index_topk``.
+    `topk_indices_buffer` is allocated `[max_num_batched_tokens,
+    index_topk]` in nvidia/model.py, so its width is `index_topk`.
 
-    Alignment classes: every live caller slices ``seq_lens`` and
-    ``gather_lens`` by the same ``chunk_start``, so those two always agree;
-    ``query_start_loc`` is offset by ``num_decodes + chunk_start`` and varies
-    independently; ``topk_indices`` is a row slice of an int32 buffer whose
+    Alignment classes: every live caller slices `seq_lens` and
+    `gather_lens` by the same `chunk_start`, so those two always agree;
+    `query_start_loc` is offset by `num_decodes + chunk_start` and varies
+    independently; `topk_indices` is a row slice of an int32 buffer whose
     width is a multiple of 4 here, so it is always 16-byte aligned.
     """
     from vllm.models.deepseek_v4.common.ops.cache_utils import (
@@ -128,9 +129,9 @@ def test_combine_topk_swa_warmup_matches_live(max_model_len: int) -> None:
     """Warmup must enumerate exactly the live key set -- no more, no less.
 
     Would have caught 14d3908be2: the C128A row was hardcoded
-    ``topk=topk_width=8192`` (only correct near a 1M-token context; the live
+    `topk=topk_width=8192` (only correct near a 1M-token context; the live
     width at 163840 is 1280), the C4A rows were hardcoded 512/1024 instead of
-    ``hf_config.index_topk``, and the SWA-only row was paired with a width it
+    `hf_config.index_topk`, and the SWA-only row was paired with a width it
     never sees.
     """
     from vllm.models.deepseek_v4.common.ops.cache_utils import (
@@ -186,12 +187,12 @@ def test_combine_topk_swa_c128a_width_tracks_max_model_len() -> None:
 
 
 def test_no_warmup_key_has_zero_compress_ratio() -> None:
-    """``COMPRESS_RATIO`` is a constexpr divisor; 0 is not a legal value.
+    """`COMPRESS_RATIO` is a constexpr divisor; 0 is not a legal value.
 
     Would have caught 14d3908be2's indexer hunk: a checkpoint storing 0 for
-    its SWA-only layers made ``BuildPrefillChunkMetadataKernel`` warm
-    ``global_ctx // 0`` and never warm the ``COMPRESS_RATIO=1`` the layer
-    (which clamps with ``max(1, ...)``) actually launches.
+    its SWA-only layers made `BuildPrefillChunkMetadataKernel` warm
+    `global_ctx // 0` and never warm the `COMPRESS_RATIO=1` the layer
+    (which clamps with `max(1, ...)`) actually launches.
     """
     from vllm.models.deepseek_v4.common.ops.cache_utils import (
         _COMBINE_TOPK_SWA_INDICES_KERNEL,
@@ -221,12 +222,12 @@ def test_no_warmup_key_has_zero_compress_ratio() -> None:
 
 
 def test_index_topk_is_the_only_width_of_the_shared_topk_buffer() -> None:
-    """``topk_tokens`` and the buffer it writes must be the same number.
+    """`topk_tokens` and the buffer it writes must be the same number.
 
-    ``_fill_short_context_topk_indices`` strides rows by ``TOP_K``
-    (``output + row * TOP_K``), and ``TOP_K`` is the indexer's
-    ``self.topk_tokens``; the buffer it writes is allocated with
-    ``config.index_topk`` columns. If those two ever stop being the same
+    `_fill_short_context_topk_indices` strides rows by `TOP_K`
+    (`output + row * TOP_K`), and `TOP_K` is the indexer's
+    `self.topk_tokens`; the buffer it writes is allocated with
+    `config.index_topk` columns. If those two ever stop being the same
     config field the short-context path writes each row at the wrong offset,
     which no shape check catches because the buffer is one flat allocation.
     """

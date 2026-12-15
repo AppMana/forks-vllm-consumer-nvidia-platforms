@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Zero-layer PP ranks (VLLM_PP_LAYER_PARTITION tail ``...,4,0``).
+"""Zero-layer PP ranks (VLLM_PP_LAYER_PARTITION tail `...,4,0`).
 
 The DSpark draft rank (last PP rank) hosts the 3-stage MTP graft plus the LM
 head next to what is today 1 main-model decoder layer. Moving that layer to
-the previous rank (partition tail ``...,4,0``) frees its weights and KV on the
-draft rank. The aux relay in ``DeepseekV4Model.forward`` was already designed
-for any contiguous partition: boundaries below ``start_layer`` arrive relayed,
-the boundary AT ``start_layer`` is reconstructed from the received MHC stream.
+the previous rank (partition tail `...,4,0`) frees its weights and KV on the
+draft rank. The aux relay in `DeepseekV4Model.forward` was already designed
+for any contiguous partition: boundaries below `start_layer` arrive relayed,
+the boundary AT `start_layer` is reconstructed from the received MHC stream.
 These tests pin down the zero-layer forward tail: with zero local layers the
-layer loop never binds ``layer``, and the final MHC collapse must still run
-(reusing the ``start_layer`` cut reconstruction when it exists).
+layer loop never binds `layer`, and the final MHC collapse must still run
+(reusing the `start_layer` cut reconstruction when it exists).
 
-CPU-only: the model instance is built by bypassing ``__init__`` (same idiom as
+CPU-only: the model instance is built by bypassing `__init__` (same idiom as
 test_dspark_remap.py) with deterministic stand-ins for the MHC ops.
 """
 
@@ -50,6 +50,7 @@ class _FakeDecoderLayer(nn.Module):
         res_mix,
         residual,
         mega_gate_metadata=None,
+        reuse_residual=False,
     ):
         return hidden_states + 1.0, residual, post_mix, res_mix
 
@@ -67,6 +68,7 @@ def _make_model(
     nn.Module.__init__(inst)
     inst.config = SimpleNamespace(hidden_size=H)
     inst.use_native_mega_moe = False
+    inst.use_mega_gate = False
     inst.hc_mult = HC
     inst.rms_norm_eps = 1e-6
     inst.hc_eps = 1e-6
@@ -132,7 +134,7 @@ def test_partition_zero_tail_parses(monkeypatch):
 def test_zero_layer_last_rank_dspark_aux(monkeypatch):
     """Zero-layer draft rank: relayed aux + cut reconstruction, collapse reused.
 
-    Mirrors the production ``...,4,0`` layout scaled down: 5-layer target, aux
+    Mirrors the production `...,4,0` layout scaled down: 5-layer target, aux
     boundaries (3, 4, 5); the last rank owns no layers, receives aux 3 and 4
     relayed, and reconstructs boundary 5 (== start_layer) from the MHC stream.
     """

@@ -213,6 +213,16 @@ def test_kernel_warmup_runs_model_agnostic_zero_kv_warmup(monkeypatch, use_v2):
         worker.model_runner, "kv_block_zeroer" if use_v2 else "_kv_block_zeroer", zeroer
     )
     worker.model_runner.kv_cache_config = SimpleNamespace(num_blocks=123)
+    worker.model_config.hf_text_config = getattr(
+        worker.model_config,
+        "hf_config",
+        SimpleNamespace(model_type="deepseek_v4"),
+    )
+    if not hasattr(worker.model_config.hf_text_config, "model_type"):
+        worker.model_config.hf_text_config.model_type = "deepseek_v4"
+    worker.scheduler_config.max_num_scheduled_tokens = getattr(
+        worker.scheduler_config, "max_num_batched_tokens", 1024
+    )
     worker.vllm_config = SimpleNamespace(
         model_config=worker.model_config,
         kernel_config=SimpleNamespace(
@@ -220,7 +230,9 @@ def test_kernel_warmup_runs_model_agnostic_zero_kv_warmup(monkeypatch, use_v2):
             enable_cutedsl_warmup=False,
             enable_jit_warmup=False,
         ),
-        compilation_config=SimpleNamespace(cudagraph_capture_sizes=[]),
+        compilation_config=SimpleNamespace(
+            cudagraph_capture_sizes=[], compile_sizes=[]
+        ),
     )
     worker.get_model = lambda: torch.nn.Module()
     worker.model_runner.get_model = worker.get_model
@@ -242,6 +254,7 @@ def test_kernel_warmup_runs_model_agnostic_zero_kv_warmup(monkeypatch, use_v2):
         "vllm.model_executor.warmup.minimax_m3_msa_warmup.minimax_m3_msa_warmup",
         Mock(),
     )
+    monkeypatch.setattr(kernel_warmup, "_warmup_flashinfer_attention", Mock())
 
     kernel_warmup.kernel_warmup(worker)
 

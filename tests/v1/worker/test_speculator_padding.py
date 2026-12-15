@@ -33,7 +33,7 @@ def _speculator(max_num_reqs: int) -> DraftModelSpeculator:
     spec = object.__new__(_Speculator)
     spec.max_num_reqs = max_num_reqs
     spec.dcp_size = 1
-    spec.max_model_len = 8192
+    spec.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=8192))
     spec.draft_max_seq_len = 8192
     spec.arange_np = np.arange(max_num_reqs + 1, dtype=np.int32)
     spec.draft_is_prefilling = torch.zeros(max_num_reqs, dtype=torch.bool)

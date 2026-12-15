@@ -104,6 +104,7 @@ def test_real_pp_anchor_is_verified_and_caps_emission_at_k() -> None:
     rejection_sampler.sampler = SimpleNamespace(
         compute_nans=False,
         return_sampling_mask=False,
+        get_logprobs_dims=lambda _idx_mapping_np: None,
         sampling_states=SimpleNamespace(
             max_num_logprobs=lambda _idx_mapping_np: NO_LOGPROBS
         ),

@@ -87,8 +87,20 @@ def _direct_deep_pipeline_warmup_prefill_frame(
     pipeline_parallel_size = 12
     runner = SimpleNamespace(
         is_pooling_model=False,
+        is_last_pp_rank=False,
+        is_encoder_decoder=False,
         max_num_reqs=32,
+        max_model_len=4000,
+        decode_query_len=1,
+        num_speculative_steps=0,
+        model_state=SimpleNamespace(max_encoder_len=0),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=1024, max_num_seqs=32),
         parallel_config=SimpleNamespace(pipeline_parallel_size=pipeline_parallel_size),
+        vllm_config=SimpleNamespace(
+            num_lookahead_tokens=0,
+            is_mm_encoder_only=False,
+            speculative_config=None,
+        ),
         kv_connector=_FakeKVConnector(),
         kv_cache_config=SimpleNamespace(
             num_blocks=4096,
@@ -946,9 +958,7 @@ def test_streaming_topk_warmup_covers_production_slab_shapes(
     k_scale = torch.rand(n, dtype=torch.float32, device=device) + 0.5
     weights = torch.randn(m, 64, dtype=torch.float32, device=device) * 0.05
     ks = torch.zeros(m, dtype=torch.int32, device=device)
-    ke = (torch.arange(m, dtype=torch.int32, device=device) + (n - m) + 1).clamp_(
-        max=n
-    )
+    ke = (torch.arange(m, dtype=torch.int32, device=device) + (n - m) + 1).clamp_(max=n)
     out = torch.empty((m, topk), dtype=torch.int32, device=device)
     streaming_prefill_topk(
         q, (k, k_scale), weights, ks, ke, out, topk, slab_rows=slab_rows, qk_int8=True

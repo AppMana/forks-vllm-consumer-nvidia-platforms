@@ -65,12 +65,6 @@ from lmcache.integration.vllm.kv_cache_group_edits import (
 )
 from lmcache.integration.vllm.kv_cache_groups import (
     create_engine_group_infos_from_vllm,
-    group_prefix_replay_tokens,
-    group_specs,
-    is_align_mode_mamba_group,
-    is_per_request_state_group,
-    is_scratch_group,
-    tokens_per_group_block,
 )
 from lmcache.integration.vllm.lazy_offload_manager import LazyOffloadManager
 from lmcache.integration.vllm.lmcache_mp_metadata import (
@@ -90,7 +84,26 @@ from lmcache.integration.vllm.mp_server_launcher import (
 from lmcache.integration.vllm.utils import (
     vllm_layout_hints,
 )
-from lmcache.v1.client.worker_transfer import LMCacheDrivenTransferContext
+
+try:
+    from lmcache.integration.vllm.kv_cache_groups import (
+        group_prefix_replay_tokens,
+        group_specs,
+        is_align_mode_mamba_group,
+        is_per_request_state_group,
+        is_scratch_group,
+        tokens_per_group_block,
+    )
+    from lmcache.v1.client.worker_transfer import LMCacheDrivenTransferContext
+except ImportError:
+    # LMCache < 0.5.8 uses _ExternalLMCacheMPConnector resolved at module bottom.
+    group_prefix_replay_tokens = None  # type: ignore[assignment]
+    group_specs = None  # type: ignore[assignment]
+    is_align_mode_mamba_group = None  # type: ignore[assignment]
+    is_per_request_state_group = None  # type: ignore[assignment]
+    is_scratch_group = None  # type: ignore[assignment]
+    tokens_per_group_block = None  # type: ignore[assignment]
+    LMCacheDrivenTransferContext = None  # type: ignore[assignment,misc]
 
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_utils import BlockHash, maybe_convert_block_hash
