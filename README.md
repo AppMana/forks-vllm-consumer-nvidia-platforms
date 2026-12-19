@@ -16,6 +16,12 @@ records the procedure and the invariants each merge has to preserve.
 | [`appmana/deepseek-v4-int4-int8`](https://huggingface.co/appmana/deepseek-v4-int4-int8) | `3b25318eca9ccebc48130251d2c8b825341ad0ea` | `deepseek-ai/DeepSeek-V4-Flash-0731` at `9e165c30e2704aec5d9d593cce3eebd58bbef1cb` | INT4 group-32 routed experts (MSE scales), channel-INT8 dense, shared-expert and attention linears, packed `int8_ds_mla` cache, INT8 sparse indexer, three native DSpark draft stages | PP=11 or PP=12 across RTX 3090s; TP=2 across two GB10s |
 | [`appmana/deepseek-v4-flash-vision-exp-int4-int8`](https://huggingface.co/appmana/deepseek-v4-flash-vision-exp-int4-int8) | `65df4c51a2e724340c7963ccddd1f5199a2575e4` (BF16 vision tower on branch `bf16-vision-reference`, `bee7f4e9f445e49067b35d88e4ef3ef3ca9f1a56`) | `deepseek-ai/DeepSeek-V4-Flash-Vision-Exp` at `6821d6ad3681a4b137b066b76094fa82ebd0a380` | The same language quantization plus a group-32 W8A8 INT8 vision tower and aligner run on integer tensor cores | PP=11 across RTX 3090s with layer partition `4,4,4,4,4,4,4,4,5,5,1`, eight images per request, eight sequences, DSpark with seven probabilistic draft tokens |
 
+For the 1214 GGUF checkpoint, `--model-loader-extra-config` may also name
+`mmproj_file` (Unsloth `mmproj-BF16.gguf`). When `--limit-mm-per-prompt` allows
+images, the `dsv41_gguf` loader verifies and loads the vision tower, aligner,
+and image delimiters into `DeepseekV41ForCausalLM`; an image limit of 0 rejects
+the mmproj and keeps the text-only path.
+
 The `dsv4_int` and `dsv41_gguf` configurations declare a `vllm` block naming
 the kernels and `int8_ds_mla` cache they require; stock vLLM cannot load them.
 The separate `appmana/deepseek-v4-nvfp4-fp8` checkpoint uses a different

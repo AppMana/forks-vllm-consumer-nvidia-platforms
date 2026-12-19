@@ -7,6 +7,7 @@ Tensor names follow the Unsloth dsv41-all converter at
 stored as their FP32 product; no inverse BF16 factorization is attempted.
 """
 
+import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -81,6 +82,71 @@ def plain_target(name):
         raise ValueError(f"Unmapped GGUF plain tensor: {name}")
     suffix, shard = mapping[tail]
     return f"model.layers.{number}.{suffix}", shard, "plain"
+
+
+def vision_target(name):
+    """Map an Unsloth mmproj tensor name to a model suffix, shard, and transform."""
+    static = {
+        "mm.1.bias": ("aligner.w1.bias", None),
+        "mm.1.weight": ("aligner.w1.weight", None),
+        "mm.2.bias": ("aligner.w2.bias", None),
+        "mm.2.weight": ("aligner.w2.weight", None),
+        "v.patch_embd.bias": ("vision.patch_embed.proj.bias", None),
+        "v.patch_embd.weight": ("vision.patch_embed.proj.weight", None),
+        "v.post_ln.weight": ("vision.norm.weight", None),
+        "v.image_newline": ("image_newline", None),
+        "v.token_embd.img_start": ("image_start", None),
+        "v.token_embd.img_end": ("image_end", None),
+    }
+    if name in static:
+        target, shard = static[name]
+        transform = "patch_embed" if name == "v.patch_embd.weight" else "plain"
+        return target, shard, transform
+    match = re.fullmatch(r"v\.blk\.(\d+)\.(.+)", name)
+    if match is None:
+        raise ValueError(f"Unmapped vision GGUF tensor: {name}")
+    number, tail = match.groups()
+    mapping = {
+        "ln1.weight": ("norm1.weight", None),
+        "ln2.weight": ("norm2.weight", None),
+        "attn_qkv.weight": ("attn.wqkv.weight", None),
+        "attn_qkv.bias": ("attn.wqkv.bias", None),
+        "attn_out.weight": ("attn.wo.weight", None),
+        "attn_out.bias": ("attn.wo.bias", None),
+        "ffn_gate.weight": ("mlp.w1.weight", 0),
+        "ffn_up.weight": ("mlp.w1.weight", 1),
+        "ffn_down.weight": ("mlp.w2.weight", None),
+    }
+    if tail not in mapping:
+        raise ValueError(f"Unmapped vision GGUF tensor: {name}")
+    suffix, shard = mapping[tail]
+    return f"vision.blocks.{number}.{suffix}", shard, "plain"
+
+
+def _vision_parameter_names(model):
+    return {
+        name
+        for name, _ in model.named_parameters()
+        if name.startswith(("vision.", "aligner."))
+        or name in ("image_start", "image_end", "image_newline")
+    }
+
+
+def _vision_expected_shape(module, target, shard, param):
+    leaf = target.rsplit(".", 1)[-1]
+    if module is None:
+        return tuple(param.shape)
+    if hasattr(module, "output_sizes") and shard is not None:
+        if leaf == "weight":
+            return (module.output_sizes[shard], module.input_size)
+        if leaf == "bias":
+            return (module.output_sizes[shard],)
+    if hasattr(module, "output_size") and hasattr(module, "input_size"):
+        if leaf == "weight":
+            return (module.output_size, module.input_size)
+        if leaf == "bias":
+            return (module.output_size,)
+    return tuple(param.shape)
 
 
 def index_plain(paths):
@@ -196,17 +262,23 @@ def _resolve(params, suffix):
 
 
 @torch.no_grad()
-def load_plain_parameters(model, paths, *, tp_rank, tp_size, audit_only=False):
+def load_plain_parameters(
+    model, paths, *, tp_rank, tp_size, audit_only=False, skip_params=()
+):
     """Preflight all routes and payloads, then load every non-compact parameter.
 
     Missing parameters, unmapped tensors and incomplete merged projections fail
     before writes. Compact owners consume their descriptors during post-loading.
+    Parameters named in `skip_params` are owned by another loader.
     The returned audit names every consumed checkpoint tensor and parameter.
     """
     if tp_size <= 0 or not 0 <= tp_rank < tp_size:
         raise ValueError("Invalid GGUF tensor-parallel rank")
     plain, all_names = index_plain(paths)
-    params = dict(model.named_parameters())
+    skipped = set(skip_params)
+    params = {
+        name: param for name, param in model.named_parameters() if name not in skipped
+    }
     compact: set[str] = set()
     for module in model.modules():
         method = getattr(module, "quant_method", None)
@@ -315,6 +387,81 @@ def load_plain_parameters(model, paths, *, tp_rank, tp_size, audit_only=False):
     return audit
 
 
+@torch.no_grad()
+def load_vision_parameters(model, path, *, tp_rank, tp_size, audit_only=False):
+    """Preflight and load Unsloth mmproj tensors into a DeepSeek-V4.1 VL model."""
+    if tp_size <= 0 or not 0 <= tp_rank < tp_size:
+        raise ValueError("Invalid GGUF tensor-parallel rank")
+    path = Path(path).resolve()
+    plain, all_names = index_plain([path])
+    unsupported = set(all_names) - set(plain)
+    if unsupported:
+        raise ValueError(f"Unsupported vision GGUF tensors: {sorted(unsupported)}")
+    params = dict(model.named_parameters())
+    vision_params = _vision_parameter_names(model)
+    if not vision_params:
+        raise ValueError("Vision GGUF loading requires a model with a vision tower")
+    routes, covered = [], set()
+    merged = {}
+    for source in plain.values():
+        target, shard, transform = vision_target(source.name)
+        if target not in params:
+            raise ValueError(f"Vision GGUF target missing from model: {target}")
+        if target not in vision_params:
+            raise ValueError(f"Vision GGUF targets non-vision parameter: {target}")
+        if target in covered and shard is None:
+            raise ValueError(f"Multiple vision GGUF tensors target {target}")
+        covered.add(target)
+        if shard is not None:
+            merged.setdefault(target, set()).add(shard)
+        source_shape = source.shape
+        if transform == "patch_embed":
+            if len(source_shape) < 2:
+                raise ValueError(
+                    f"Vision GGUF patch embedding has invalid shape: {source_shape}"
+                )
+            source_shape = (source_shape[0], math.prod(source_shape[1:]))
+        module_name = target.rsplit(".", 1)[0] if "." in target else None
+        module = model.get_submodule(module_name) if module_name else None
+        expected = _vision_expected_shape(module, target, shard, params[target])
+        if source_shape != expected:
+            raise ValueError(
+                f"Vision GGUF shape disagrees with {target}: "
+                f"{source_shape} != {expected}"
+            )
+        if source.path.stat().st_size < source.offset + source.nbytes:
+            raise ValueError(f"Truncated GGUF plain payload: {source.name}")
+        routes.append((source, target, shard, transform))
+    missing = vision_params - covered
+    if missing:
+        raise ValueError(f"Vision parameters missing from mmproj: {sorted(missing)}")
+    for target, shards in merged.items():
+        module = model.get_submodule(target.rsplit(".", 1)[0])
+        expected = set(range(len(module.output_sizes)))
+        if shards != expected:
+            raise ValueError(
+                f"Incomplete merged vision GGUF parameter: {target}, "
+                f"{shards} != {expected}"
+            )
+    audit = {
+        "vision_tensors": sorted(plain),
+        "vision_parameters": sorted(covered),
+        "weights_loaded": not audit_only,
+    }
+    if audit_only:
+        return audit
+    for source, target, shard, transform in routes:
+        data, param = source.read(), params[target]
+        if transform == "patch_embed":
+            data = data.reshape(data.shape[0], -1)
+        loader: Any = getattr(param, "weight_loader", default_weight_loader)
+        if shard is None:
+            loader(param, data)
+        else:
+            loader(param, data, shard)
+    return audit
+
+
 class Dsv41GGUFModelLoader(BaseModelLoader):
     """Load pinned local GGUF shards, retaining compact quant-method ownership."""
 
@@ -326,11 +473,15 @@ class Dsv41GGUFModelLoader(BaseModelLoader):
             raise ValueError(
                 "dsv41_gguf loader requires gguf_files in loader extra config"
             )
+        mmproj = extra.get("mmproj_file")
+        self.mmproj_file = Path(mmproj).resolve() if mmproj else None
 
     def download_model(self, model_config):
         for path in self.files:
             if not path.is_file():
                 raise FileNotFoundError(path)
+        if self.mmproj_file is not None and not self.mmproj_file.is_file():
+            raise FileNotFoundError(self.mmproj_file)
 
     def create_model(self, vllm_config, model_config, prefix=""):
         if tuple(getattr(vllm_config.quant_config, "files", ())) != self.files:
@@ -349,9 +500,18 @@ class Dsv41GGUFModelLoader(BaseModelLoader):
                 "or disable CUDA graphs. Full CUDA graphs cannot perform disk I/O."
             )
         mm_config = model_config.multimodal_config
-        if mm_config is not None and mm_config.get_limit_per_prompt("image") != 0:
+        image_limit = (
+            mm_config.get_limit_per_prompt("image") if mm_config is not None else 0
+        )
+        if image_limit > 0:
+            if self.mmproj_file is None:
+                raise ValueError(
+                    "Vision GGUF loading requires mmproj_file in "
+                    "model_loader_extra_config"
+                )
+        elif self.mmproj_file is not None:
             raise ValueError(
-                "This GGUF checkpoint contains text weights only; set image limit to 0"
+                "mmproj_file requires a positive image limit; set --limit-mm-per-prompt"
             )
         model = super().create_model(vllm_config, model_config, prefix)
         # _mark_tower_model removes disabled child modules, but its delimiter
@@ -359,12 +519,25 @@ class Dsv41GGUFModelLoader(BaseModelLoader):
         if hasattr(model, "language_model"):
             from vllm.model_executor.models.utils import StageMissingLayer
 
-            if not isinstance(model.vision, StageMissingLayer):
-                raise ValueError(
-                    "Text GGUF loading requires the vision tower to be disabled"
-                )
-            for name in ("image_start", "image_end", "image_newline"):
-                model.register_parameter(name, None)
+            if image_limit > 0:
+                if not hasattr(model, "vision") or isinstance(
+                    model.vision, StageMissingLayer
+                ):
+                    raise ValueError(
+                        "Vision GGUF loading requires an enabled vision tower"
+                    )
+                for name in ("image_start", "image_end", "image_newline"):
+                    if getattr(model, name, None) is None:
+                        raise ValueError(f"Vision GGUF model is missing {name}")
+            else:
+                if not isinstance(model.vision, StageMissingLayer):
+                    raise ValueError(
+                        "Text GGUF loading requires the vision tower to be disabled"
+                    )
+                for name in ("image_start", "image_end", "image_newline"):
+                    model.register_parameter(name, None)
+        elif image_limit > 0:
+            raise ValueError("Vision GGUF loading requires a DeepseekV41 VL model")
         return model
 
     def load_weights(self, model, model_config):
@@ -373,9 +546,25 @@ class Dsv41GGUFModelLoader(BaseModelLoader):
             get_tensor_model_parallel_world_size,
         )
 
-        model.gguf_load_audit = load_plain_parameters(
+        tp_rank = get_tensor_model_parallel_rank()
+        tp_size = get_tensor_model_parallel_world_size()
+        vision_params = (
+            _vision_parameter_names(model) if self.mmproj_file is not None else set()
+        )
+        audit = load_plain_parameters(
             model,
             self.files,
-            tp_rank=get_tensor_model_parallel_rank(),
-            tp_size=get_tensor_model_parallel_world_size(),
+            tp_rank=tp_rank,
+            tp_size=tp_size,
+            skip_params=vision_params,
         )
+        if self.mmproj_file is not None:
+            audit.update(
+                load_vision_parameters(
+                    model,
+                    self.mmproj_file,
+                    tp_rank=tp_rank,
+                    tp_size=tp_size,
+                )
+            )
+        model.gguf_load_audit = audit
