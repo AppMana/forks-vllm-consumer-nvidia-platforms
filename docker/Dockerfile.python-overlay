@@ -6,6 +6,7 @@ ARG VLLM_BUILD_COMMIT
 ARG VLLM_IMAGE_TAG
 
 COPY vllm/model_executor/model_loader/default_loader.py /tmp/vllm-overlay/model_executor/model_loader/default_loader.py
+COPY vllm/model_executor/model_loader/dsv41_gguf_loader.py /tmp/vllm-overlay/model_executor/model_loader/dsv41_gguf_loader.py
 COPY vllm/model_executor/layers/quantization/dsv4_int.py /tmp/vllm-overlay/model_executor/layers/quantization/dsv4_int.py
 COPY vllm/models/deepseek_v4/nvidia/dspark.py /tmp/vllm-overlay/models/deepseek_v4/nvidia/dspark.py
 COPY vllm/v1/executor/ray_executor_v2.py /tmp/vllm-overlay/v1/executor/ray_executor_v2.py
@@ -34,6 +35,7 @@ runtime_files = (
     "v1/worker/gpu/model_runner.py",
     "v1/worker/gpu/pp_utils.py",
     "v1/worker/gpu_worker.py",
+    "model_executor/model_loader/dsv41_gguf_loader.py",
 )
 for relative in runtime_files:
     shutil.copy2(sources / relative, root / relative)
@@ -42,6 +44,7 @@ quant = (root / runtime_files[0]).read_text()
 loader = (root / runtime_files[1]).read_text()
 draft = (root / runtime_files[2]).read_text()
 assert "matched_files" in loader
+assert "mmproj_file" in (root / "model_executor/model_loader/dsv41_gguf_loader.py").read_text()
 assert "is_checkpoint_optional" in quant
 assert "_indexed_dspark_weight_manifest" in draft
 assert "missing_checkpoint_names" in draft
